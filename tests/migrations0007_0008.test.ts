@@ -59,6 +59,13 @@ describe('Migrations 0007 and 0008 static security & contract audit', () => {
       /revoke all on table[\s\S]*integrations\.credential_vault[\s\S]*from public, anon, authenticated;/i
     );
     expect(sql).not.toMatch(/grant\s+[^;]*credential_vault/i);
+    expect(sql).toMatch(/connected_by = auth\.uid\(\)/i);
+    expect(sql).toMatch(/actor_user_id is null or actor_user_id = auth\.uid\(\)/i);
+
+    const m0007 = readMigration('0007_james_core_and_executions.sql');
+    expect(m0007).toMatch(/grant update \(status, resolved_at\) on table intelligence\.pending_confirmations to authenticated/i);
+    expect(m0007).toMatch(/james\.memories[\s\S]*created_by = auth\.uid\(\)/i);
+    expect(m0007).toMatch(/james\.agent_runs[\s\S]*user_id = auth\.uid\(\)/i);
 
     // Seeds all 6 providers honestly marking only google_calendar implemented
     for (const id of [

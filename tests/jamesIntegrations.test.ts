@@ -23,6 +23,9 @@ describe('AES-256-GCM token encryption', () => {
     const encrypted = encryptTokenSet('ya29.secret-access-token', '1//secret-refresh-token');
     expect(encrypted.accessTokenEnc).not.toContain('secret-access-token');
     expect(encrypted.refreshTokenEnc).not.toContain('secret-refresh-token');
+    const refreshParts = (encrypted.refreshTokenEnc ?? '').split('.');
+    expect(refreshParts).toHaveLength(3);
+    expect(refreshParts[0]).not.toBe(encrypted.iv);
 
     const decrypted = decryptTokenSet(encrypted);
     expect(decrypted.accessToken).toBe('ya29.secret-access-token');

@@ -65,6 +65,8 @@ export interface TableMapping<T extends Record<string, unknown> = Record<string,
   hasUpdatedAt: boolean;
   /** True for append-only tables (SELECT + INSERT only; no UPDATE/DELETE RLS grant). */
   isAppendOnly: boolean;
+  /** Optional composite natural unique key columns (remote snake_case) checked before insert to avoid 23505 conflicts. */
+  naturalKey?: readonly string[];
   toRemote: (local: T, workspaceId: string, userId: string) => Record<string, unknown>;
   fromRemote: (row: Record<string, unknown>) => T;
 }
@@ -238,13 +240,16 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     toRemote: (l, ws, uid) => {
       const existingMeta = asRecord(l.metadata);
       const status = asString(l.status, 'todo');
+      const localPriority = asString(l.priority, 'medium');
+      // Live public.tasks CHECK constraint allows ('low','medium','high','urgent').
+      const remotePriority = localPriority === 'critical' ? 'urgent' : localPriority;
       const row: Record<string, unknown> = {
         id: l.id,
         workspace_id: ws,
         title: l.title,
         description: asString(l.notes),
         status,
-        priority: asString(l.priority, 'medium'),
+        priority: remotePriority,
         due_at: dateToTimestamptz(l.dueDate),
         completed_at:
           status === 'done'
@@ -266,12 +271,14 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     },
     fromRemote: (r) => {
       const meta = asRecord(r.metadata);
+      const rawPriority = asString(r.priority, 'medium');
+      const priority: Priority = rawPriority === 'urgent' ? 'critical' : (rawPriority as Priority);
       return {
         id: asString(r.id),
         workspaceId: asString(r.workspace_id),
         title: asString(r.title),
         category: asString(meta.category, 'Personal'),
-        priority: asString(r.priority, 'medium') as Priority,
+        priority,
         status: asString(r.status, 'todo') as Task['status'],
         dueDate: timestamptzToDate(r.due_at),
         isDailyPriority: Boolean(meta.isDailyPriority),
@@ -293,6 +300,7 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     hasDeletedAt: false,
     hasUpdatedAt: true,
     isAppendOnly: false,
+    naturalKey: ['workspace_id', 'plan_date'],
     toRemote: (l, ws, uid) => {
       const row: Record<string, unknown> = {
         id: l.id,
@@ -340,12 +348,21 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
           ? pct
           : Number(((pct / 100) * targetValue).toFixed(2));
 
+      // Live public.goals CHECK constraint allows ('draft','active','paused','completed','abandoned').
+      const localStatus = asString(l.status, 'active');
+      const remoteStatus =
+        localStatus === 'archived'
+          ? 'abandoned'
+          : localStatus === 'paused' && existingMeta.remoteStatus === 'draft'
+            ? 'draft'
+            : localStatus;
+
       const row: Record<string, unknown> = {
         id: l.id,
         workspace_id: ws,
         title: l.title,
         description: asString(l.description),
-        status: asString(l.status, 'active'),
+        status: remoteStatus,
         category: asString(l.category, 'Personal'),
         target_value: targetValue,
         current_value: currentValue,
@@ -355,6 +372,7 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
         metadata: {
           ...existingMeta,
           progressPercent: pct,
+          remoteStatus,
         },
         updated_at: l.updatedAt,
       };
@@ -371,12 +389,19 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
       } else if (Number.isFinite(Number(meta.progressPercent))) {
         progressPercent = clampPercent(Number(meta.progressPercent));
       }
+      const rawStatus = asString(r.status, 'active');
+      const status: Goal['status'] =
+        rawStatus === 'abandoned'
+          ? 'archived'
+          : rawStatus === 'draft'
+            ? 'paused'
+            : (rawStatus as Goal['status']);
       return {
         id: asString(r.id),
         workspaceId: asString(r.workspace_id),
         title: asString(r.title),
         category: asString(r.category, 'Personal'),
-        status: asString(r.status, 'active') as Goal['status'],
+        status,
         progressPercent,
         targetDate: asNullableString(r.target_date),
         description: asString(r.description),
@@ -384,7 +409,7 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
         currentValue,
         unit: asNullableString(r.unit),
         startDate: asNullableString(r.start_date),
-        metadata: meta,
+        metadata: { ...meta, remoteStatus: rawStatus },
         createdAt: asString(r.created_at),
         updatedAt: asString(r.updated_at),
       };
@@ -446,6 +471,7 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     hasDeletedAt: false,
     hasUpdatedAt: false,
     isAppendOnly: false,
+    naturalKey: ['habit_id', 'entry_date'],
     toRemote: (l, ws, uid) => {
       const row: Record<string, unknown> = {
         id: l.id,
@@ -622,6 +648,7 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     hasDeletedAt: false,
     hasUpdatedAt: true,
     isAppendOnly: false,
+    naturalKey: ['workspace_id', 'category', 'period_month', 'currency'],
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -690,6 +717,7 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     hasDeletedAt: false,
     hasUpdatedAt: true,
     isAppendOnly: false,
+    naturalKey: ['workspace_id', 'logged_on', 'created_by'],
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -1323,10 +1351,44 @@ export async function pushSyncQueue(params: {
         workspaceId,
         userId
       );
+      let targetEntityId = item.entityId;
+      let matchedByNaturalKey = false;
+
+      // Check composite natural unique key (e.g. daily_plans, habit_entries, budgets, wellness.checkins)
+      // so cross-device inserts with different UUIDs update the existing row instead of throwing 23505.
+      if (!remoteExists && mapping.naturalKey && mapping.naturalKey.length > 0) {
+        let natQuery = getTable(client, mapping.schema, mapping.table)
+          .select(mapping.primaryKey)
+          .eq('workspace_id', workspaceId);
+        let canQuery = true;
+        for (const col of mapping.naturalKey) {
+          if (col === 'workspace_id') continue;
+          const val = remotePayload[col];
+          if (val === undefined || val === null || val === '') {
+            canQuery = false;
+            break;
+          }
+          natQuery = natQuery.eq(col, val);
+        }
+        if (canQuery) {
+          const natRes = await natQuery.limit(1);
+          if (!natRes.error && Array.isArray(natRes.data) && natRes.data.length > 0) {
+            const foundId = (natRes.data[0] as unknown as Record<string, unknown>)[mapping.primaryKey];
+            if (typeof foundId === 'string' && foundId.length > 0) {
+              remoteExists = true;
+              matchedByNaturalKey = true;
+              targetEntityId = foundId;
+              // Never overwrite existing row primary key when matching by natural key
+              delete remotePayload[mapping.primaryKey];
+            }
+          }
+        }
+      }
+
       // Enforce ownership on user-owned tables; preserve original creator on shared tables
       if (mapping.ownerColumn) {
         remotePayload[mapping.ownerColumn] = userId;
-      } else if (remoteExists && mapping.actorColumn && mapping.actorColumn in remotePayload) {
+      } else if ((remoteExists || matchedByNaturalKey) && mapping.actorColumn && mapping.actorColumn in remotePayload) {
         delete remotePayload[mapping.actorColumn];
       }
 
@@ -1334,7 +1396,7 @@ export async function pushSyncQueue(params: {
       if (remoteExists) {
         let updateQuery = getTable(client, mapping.schema, mapping.table)
           .update(remotePayload)
-          .eq(mapping.primaryKey, item.entityId)
+          .eq(mapping.primaryKey, targetEntityId)
           .eq('workspace_id', workspaceId);
         if (mapping.ownerColumn) {
           updateQuery = updateQuery.eq(mapping.ownerColumn, userId);

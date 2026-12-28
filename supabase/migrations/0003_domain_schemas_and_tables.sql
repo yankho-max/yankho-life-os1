@@ -49,7 +49,8 @@ create table if not exists core.workspace_settings (
   owner_display_name text not null default 'Owner' check (char_length(owner_display_name) between 1 and 120),
   enabled_modules text[] not null default array[
     'command-centre','goals','habits','academics','finance','projects',
-    'wellness','career','relationships','knowledge','experiences','analytics','administration'
+    'wellness','career','relationships','knowledge','experiences','analytics',
+    'james','integrations','administration'
   ],
   updated_at timestamptz not null default timezone('utc', now())
 );

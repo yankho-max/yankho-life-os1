@@ -1,4 +1,4 @@
--- Yankho Life OS — Migration 0006: Complete 13-Module Registry Catalog
+-- Yankho Life OS — Migration 0006: Complete 15-Module Registry Catalog
 -- Safe to re-run; upserts metadata in core.module_catalog without altering existing public.modules rows.
 
 create schema if not exists core;
@@ -37,7 +37,9 @@ values
   ('knowledge', 'Knowledge', 'Organise notes, references, readings, and tagged learning.', 'Life', 10, false),
   ('experiences', 'Experiences', 'Record trips, milestones, events, and reflections.', 'Life', 11, false),
   ('analytics', 'Analytics', 'Cross-module trends calculated from stored records.', 'System', 12, true),
-  ('administration', 'Administration', 'Workspace settings, module registry, sync queue, backups, and audit logs.', 'System', 13, true)
+  ('james', 'James Core', 'Identity, autonomy, long-term memory, approvals, runs, and context inspector.', 'System', 13, true),
+  ('integrations', 'Integrations', 'External OAuth providers, read/write permissions, sync health, and audit log.', 'System', 14, true),
+  ('administration', 'Administration', 'Workspace settings, module registry, sync queue, backups, and audit logs.', 'System', 15, true)
 on conflict (slug) do update set
   name = excluded.name,
   description = excluded.description,

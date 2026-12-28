@@ -70,12 +70,12 @@ create policy audit_select on audit.events
 drop policy if exists audit_insert on audit.events;
 create policy audit_insert on audit.events
   for insert to authenticated
-  with check (core.is_workspace_member(workspace_id));
+  with check (core.is_workspace_member(workspace_id) and (actor_user_id is null or actor_user_id = auth.uid()));
 
 drop policy if exists intel_logs_select on intelligence.execution_logs;
 create policy intel_logs_select on intelligence.execution_logs
   for select to authenticated
-  using (core.is_workspace_member(workspace_id));
+  using (core.is_workspace_member(workspace_id) and user_id = auth.uid());
 
 drop policy if exists intel_logs_insert on intelligence.execution_logs;
 create policy intel_logs_insert on intelligence.execution_logs

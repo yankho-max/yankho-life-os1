@@ -147,39 +147,44 @@ create policy james_ident_update on james.identities
   using (core.has_workspace_role(workspace_id, array['owner','admin']))
   with check (core.has_workspace_role(workspace_id, array['owner','admin']));
 
+-- Lock down authenticated UPDATE on intelligence.pending_confirmations so clients cannot tamper with
+-- signature_mac, arguments_hash, payload, or server execution tracking columns.
+revoke update on table intelligence.pending_confirmations from authenticated;
+grant update (status, resolved_at) on table intelligence.pending_confirmations to authenticated;
+
 drop policy if exists james_mem_select on james.memories;
 create policy james_mem_select on james.memories
-  for select to authenticated using (core.is_workspace_member(workspace_id));
+  for select to authenticated using (core.is_workspace_member(workspace_id) and created_by = auth.uid());
 drop policy if exists james_mem_insert on james.memories;
 create policy james_mem_insert on james.memories
   for insert to authenticated with check (core.is_workspace_member(workspace_id) and created_by = auth.uid());
 drop policy if exists james_mem_update on james.memories;
 create policy james_mem_update on james.memories
   for update to authenticated
-  using (core.is_workspace_member(workspace_id))
-  with check (core.is_workspace_member(workspace_id));
+  using (core.is_workspace_member(workspace_id) and created_by = auth.uid())
+  with check (core.is_workspace_member(workspace_id) and created_by = auth.uid());
 drop policy if exists james_mem_delete on james.memories;
 create policy james_mem_delete on james.memories
-  for delete to authenticated using (core.has_workspace_role(workspace_id, array['owner','admin']) or created_by = auth.uid());
+  for delete to authenticated using (core.is_workspace_member(workspace_id) and created_by = auth.uid());
 
 drop policy if exists james_runs_select on james.agent_runs;
 create policy james_runs_select on james.agent_runs
-  for select to authenticated using (core.is_workspace_member(workspace_id));
+  for select to authenticated using (core.is_workspace_member(workspace_id) and user_id = auth.uid());
 drop policy if exists james_runs_insert on james.agent_runs;
 create policy james_runs_insert on james.agent_runs
   for insert to authenticated with check (core.is_workspace_member(workspace_id) and user_id = auth.uid());
 
 drop policy if exists james_dec_select on james.decisions;
 create policy james_dec_select on james.decisions
-  for select to authenticated using (core.is_workspace_member(workspace_id));
+  for select to authenticated using (core.is_workspace_member(workspace_id) and created_by = auth.uid());
 drop policy if exists james_dec_insert on james.decisions;
 create policy james_dec_insert on james.decisions
   for insert to authenticated with check (core.is_workspace_member(workspace_id) and created_by = auth.uid());
 drop policy if exists james_dec_update on james.decisions;
 create policy james_dec_update on james.decisions
   for update to authenticated
-  using (core.is_workspace_member(workspace_id))
-  with check (core.is_workspace_member(workspace_id));
+  using (core.is_workspace_member(workspace_id) and created_by = auth.uid())
+  with check (core.is_workspace_member(workspace_id) and created_by = auth.uid());
 
 -- updated_at triggers
 drop trigger if exists trg_set_updated_at on james.identities;

@@ -917,4 +917,137 @@ describe('Strict schema-contract reconciliation (all 20 collections + settings)'
     expect(pullRes.merged.activities.map((a) => a.id)).toEqual([MY_ACT_ID]);
     expect(pullRes.merged.activityRevisions.map((r) => r.id)).toEqual([MY_REV_ID]);
   });
+
+  it('maps tasks.priority (critical<->urgent), goals.status (archived<->abandoned), and matches composite natural keys', async () => {
+    const WS_ID = '22222222-2222-4222-8222-222222222222';
+    const USER_ID = '11111111-1111-4111-8111-111111111111';
+    const EXISTING_PLAN_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const EXISTING_HABIT_ENTRY_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const HABIT_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+
+    // Enum mappings for live CHECK constraints
+    const remoteTask = COLLECTION_MAPPINGS.tasks.toRemote(
+      {
+        id: 't1',
+        workspaceId: WS_ID,
+        title: 'Critical exam prep',
+        category: 'Academics',
+        priority: 'critical',
+        status: 'todo',
+        dueDate: '2026-12-31',
+        isDailyPriority: true,
+        notes: 'Focus',
+        createdAt: '2026-12-28T00:00:00.000Z',
+        updatedAt: '2026-12-28T00:00:00.000Z',
+      },
+      WS_ID,
+      USER_ID
+    );
+    expect(remoteTask.priority).toBe('urgent');
+    expect(COLLECTION_MAPPINGS.tasks.fromRemote(remoteTask).priority).toBe('critical');
+
+    const remoteGoal = COLLECTION_MAPPINGS.goals.toRemote(
+      {
+        id: 'g1',
+        workspaceId: WS_ID,
+        title: 'Archived goal',
+        category: 'Personal',
+        status: 'archived',
+        progressPercent: 100,
+        targetDate: null,
+        description: '',
+        createdAt: '2026-12-28T00:00:00.000Z',
+        updatedAt: '2026-12-28T00:00:00.000Z',
+      },
+      WS_ID,
+      USER_ID
+    );
+    expect(remoteGoal.status).toBe('abandoned');
+    expect(COLLECTION_MAPPINGS.goals.fromRemote(remoteGoal).status).toBe('archived');
+    expect(
+      COLLECTION_MAPPINGS.goals.fromRemote({ ...remoteGoal, status: 'draft' }).status
+    ).toBe('paused');
+
+    // Composite natural unique keys prevent duplicate-key errors across devices with distinct UUIDs
+    const { client, db } = createSchemaStrictMockSupabase({
+      'public.daily_plans': [
+        {
+          id: EXISTING_PLAN_ID,
+          workspace_id: WS_ID,
+          plan_date: '2026-12-28',
+          theme: 'Old theme',
+          priorities: ['Old'],
+          reflection: '',
+          created_by: USER_ID,
+          created_at: '2026-12-28T06:00:00.000Z',
+          updated_at: '2026-12-28T06:00:00.000Z',
+        },
+      ],
+      'public.habit_entries': [
+        {
+          id: EXISTING_HABIT_ENTRY_ID,
+          workspace_id: WS_ID,
+          habit_id: HABIT_ID,
+          entry_date: '2026-12-28',
+          completed_count: 1,
+          note: '',
+          recorded_by: USER_ID,
+          created_at: '2026-12-28T06:00:00.000Z',
+        },
+      ],
+    });
+
+    const planQ = createQueueItem({
+      table: 'dailyPlans',
+      entityId: '99999999-9999-4999-8999-999999999991',
+      operation: 'upsert',
+      payload: {
+        id: '99999999-9999-4999-8999-999999999991',
+        workspaceId: WS_ID,
+        planDate: '2026-12-28',
+        focusTheme: 'Updated theme',
+        topPriorities: ['Ship safely'],
+        reflection: 'Solid progress',
+        createdAt: '2026-12-28T07:00:00.000Z',
+        updatedAt: '2026-12-28T07:00:00.000Z',
+      },
+      localUpdatedAt: '2026-12-28T07:00:00.000Z',
+    });
+
+    const habitEntryQ = createQueueItem({
+      table: 'habitEntries',
+      entityId: '99999999-9999-4999-8999-999999999992',
+      operation: 'upsert',
+      payload: {
+        id: '99999999-9999-4999-8999-999999999992',
+        workspaceId: WS_ID,
+        habitId: HABIT_ID,
+        completedOn: '2026-12-28',
+        completedCount: 2,
+        createdAt: '2026-12-28T07:00:00.000Z',
+        updatedAt: '2026-12-28T07:00:00.000Z',
+      },
+      localUpdatedAt: '2026-12-28T07:00:00.000Z',
+    });
+
+    const res = await pushSyncQueue({
+      client,
+      workspaceId: WS_ID,
+      userId: USER_ID,
+      queue: [planQ, habitEntryQ],
+    });
+    expect(res.failedCount).toBe(0);
+    expect(res.syncedCount).toBe(2);
+    expect(db.schemaErrors).toEqual([]);
+
+    const plans = db.tables.get('public.daily_plans') ?? [];
+    expect(plans).toHaveLength(1);
+    expect(plans[0].id).toBe(EXISTING_PLAN_ID);
+    expect(plans[0].theme).toBe('Updated theme');
+
+    const entries = db.tables.get('public.habit_entries') ?? [];
+    expect(entries).toHaveLength(1);
+    expect(entries[0].id).toBe(EXISTING_HABIT_ENTRY_ID);
+    expect(entries[0].completed_count).toBe(2);
+  });
 });

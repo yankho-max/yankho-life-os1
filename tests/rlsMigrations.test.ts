@@ -83,5 +83,14 @@ describe('Supabase migrations 0003–0006 compatibility & RLS security contracts
     expect(m0005).toMatch(/grant select,\s*insert on table audit\.events to authenticated/i);
     expect(m0005).toMatch(/grant select,\s*insert on table intelligence\.execution_logs to authenticated/i);
     expect(m0005).toMatch(/status = 'pending'/i);
+    expect(m0005).toMatch(/user_id = auth\.uid\(\)/i);
+    expect(m0005).toMatch(/actor_user_id is null or actor_user_id = auth\.uid\(\)/i);
+  });
+
+  it('enforces owner-only RLS on personal domain tables and seeds all 15 modules in 0006', () => {
+    expect(m0004).toMatch(/created_by = auth\.uid\(\)/i);
+    expect(m0004).toMatch(/core\.workspace_settings/i);
+    expect(m0006).toContain("'james'");
+    expect(m0006).toContain("'integrations'");
   });
 });

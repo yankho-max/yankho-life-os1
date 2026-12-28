@@ -114,30 +114,51 @@ begin
     execute format('drop policy if exists ws_update on %s', tbl);
     execute format('drop policy if exists ws_delete on %s', tbl);
 
-    execute format(
-      'create policy ws_select on %s for select to authenticated using (core.is_workspace_member(workspace_id))',
-      tbl
-    );
-
-    if has_created_by then
+    if tbl = 'core.workspace_settings' then
+      -- Shared workspace configuration: members can read, only owner/admin can modify
       execute format(
-        'create policy ws_insert on %s for insert to authenticated with check (core.is_workspace_member(workspace_id) and created_by = auth.uid())',
+        'create policy ws_select on %s for select to authenticated using (core.is_workspace_member(workspace_id))',
         tbl
       );
-    else
       execute format(
-        'create policy ws_insert on %s for insert to authenticated with check (core.is_workspace_member(workspace_id))',
+        'create policy ws_insert on %s for insert to authenticated with check (core.has_workspace_role(workspace_id, array[''owner'',''admin'']))',
         tbl
       );
-    end if;
-
-    if tbl <> 'core.idempotency_keys' then
       execute format(
-        'create policy ws_update on %s for update to authenticated using (core.is_workspace_member(workspace_id)) with check (core.is_workspace_member(workspace_id))',
+        'create policy ws_update on %s for update to authenticated using (core.has_workspace_role(workspace_id, array[''owner'',''admin''])) with check (core.has_workspace_role(workspace_id, array[''owner'',''admin'']))',
         tbl
       );
       execute format(
         'create policy ws_delete on %s for delete to authenticated using (core.has_workspace_role(workspace_id, array[''owner'',''admin'']))',
+        tbl
+      );
+    elsif tbl = 'core.idempotency_keys' then
+      -- Append-only per-user idempotency ledger
+      execute format(
+        'create policy ws_select on %s for select to authenticated using (core.is_workspace_member(workspace_id) and created_by = auth.uid())',
+        tbl
+      );
+      execute format(
+        'create policy ws_insert on %s for insert to authenticated with check (core.is_workspace_member(workspace_id) and created_by = auth.uid())',
+        tbl
+      );
+    elsif has_created_by then
+      -- Personal Life OS domain tables (finance, wellness, academics, life, knowledge, projects, automation):
+      -- Workspace membership alone never grants access to another user's private records.
+      execute format(
+        'create policy ws_select on %s for select to authenticated using (core.is_workspace_member(workspace_id) and created_by = auth.uid())',
+        tbl
+      );
+      execute format(
+        'create policy ws_insert on %s for insert to authenticated with check (core.is_workspace_member(workspace_id) and created_by = auth.uid())',
+        tbl
+      );
+      execute format(
+        'create policy ws_update on %s for update to authenticated using (core.is_workspace_member(workspace_id) and created_by = auth.uid()) with check (core.is_workspace_member(workspace_id) and created_by = auth.uid())',
+        tbl
+      );
+      execute format(
+        'create policy ws_delete on %s for delete to authenticated using (core.is_workspace_member(workspace_id) and created_by = auth.uid())',
         tbl
       );
     end if;

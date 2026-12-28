@@ -41,12 +41,13 @@ export function encryptTokenSet(accessToken: string, refreshToken: string | null
   const encrypted = Buffer.concat([cipher.update(envelope, 'utf8'), cipher.final()]);
   const authTag = cipher.getAuthTag();
 
-  // Also encrypt refreshToken separately into its own slot if present so rotation audits stay clear
+  // Encrypt refreshToken separately with its own fresh random IV (never reuse a GCM nonce/IV with the same key)
   let refreshTokenEnc: string | null = null;
   if (refreshToken) {
-    const rCipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const rIv = crypto.randomBytes(12);
+    const rCipher = crypto.createCipheriv('aes-256-gcm', key, rIv);
     const rBuf = Buffer.concat([rCipher.update(refreshToken, 'utf8'), rCipher.final()]);
-    refreshTokenEnc = `${rBuf.toString('base64')}.${rCipher.getAuthTag().toString('base64')}`;
+    refreshTokenEnc = `${rIv.toString('base64')}.${rBuf.toString('base64')}.${rCipher.getAuthTag().toString('base64')}`;
   }
 
   return {

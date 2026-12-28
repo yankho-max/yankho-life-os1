@@ -226,32 +226,89 @@ drop policy if exists int_providers_read on integrations.providers;
 create policy int_providers_read on integrations.providers for select to authenticated using (true);
 
 drop policy if exists int_conn_select on integrations.connections;
-create policy int_conn_select on integrations.connections for select to authenticated using (core.is_workspace_member(workspace_id));
+create policy int_conn_select on integrations.connections for select to authenticated
+  using (core.has_workspace_role(workspace_id, array['owner','admin']) or (core.is_workspace_member(workspace_id) and connected_by = auth.uid()));
 drop policy if exists int_conn_write on integrations.connections;
 create policy int_conn_write on integrations.connections for all to authenticated
   using (core.has_workspace_role(workspace_id, array['owner','admin']))
   with check (core.has_workspace_role(workspace_id, array['owner','admin']));
 
 drop policy if exists int_grants_select on integrations.permission_grants;
-create policy int_grants_select on integrations.permission_grants for select to authenticated using (core.is_workspace_member(workspace_id));
+create policy int_grants_select on integrations.permission_grants for select to authenticated
+  using (
+    core.has_workspace_role(workspace_id, array['owner','admin'])
+    or (
+      core.is_workspace_member(workspace_id)
+      and exists (
+        select 1 from integrations.connections c
+        where c.id = integrations.permission_grants.connection_id
+          and c.connected_by = auth.uid()
+      )
+    )
+  );
 drop policy if exists int_grants_write on integrations.permission_grants;
 create policy int_grants_write on integrations.permission_grants for all to authenticated
   using (core.has_workspace_role(workspace_id, array['owner','admin']))
   with check (core.has_workspace_role(workspace_id, array['owner','admin']));
 
 drop policy if exists int_cursors_select on integrations.sync_cursors;
-create policy int_cursors_select on integrations.sync_cursors for select to authenticated using (core.is_workspace_member(workspace_id));
+create policy int_cursors_select on integrations.sync_cursors for select to authenticated
+  using (
+    core.has_workspace_role(workspace_id, array['owner','admin'])
+    or (
+      core.is_workspace_member(workspace_id)
+      and exists (
+        select 1 from integrations.connections c
+        where c.id = integrations.sync_cursors.connection_id
+          and c.connected_by = auth.uid()
+      )
+    )
+  );
 drop policy if exists int_history_select on integrations.sync_history;
-create policy int_history_select on integrations.sync_history for select to authenticated using (core.is_workspace_member(workspace_id));
+create policy int_history_select on integrations.sync_history for select to authenticated
+  using (
+    core.has_workspace_role(workspace_id, array['owner','admin'])
+    or (
+      core.is_workspace_member(workspace_id)
+      and exists (
+        select 1 from integrations.connections c
+        where c.id = integrations.sync_history.connection_id
+          and c.connected_by = auth.uid()
+      )
+    )
+  );
 drop policy if exists int_records_select on integrations.external_records;
-create policy int_records_select on integrations.external_records for select to authenticated using (core.is_workspace_member(workspace_id));
+create policy int_records_select on integrations.external_records for select to authenticated
+  using (
+    core.has_workspace_role(workspace_id, array['owner','admin'])
+    or (
+      core.is_workspace_member(workspace_id)
+      and exists (
+        select 1 from integrations.connections c
+        where c.id = integrations.external_records.connection_id
+          and c.connected_by = auth.uid()
+      )
+    )
+  );
 drop policy if exists int_webhooks_select on integrations.webhook_subscriptions;
-create policy int_webhooks_select on integrations.webhook_subscriptions for select to authenticated using (core.is_workspace_member(workspace_id));
+create policy int_webhooks_select on integrations.webhook_subscriptions for select to authenticated
+  using (
+    core.has_workspace_role(workspace_id, array['owner','admin'])
+    or (
+      core.is_workspace_member(workspace_id)
+      and exists (
+        select 1 from integrations.connections c
+        where c.id = integrations.webhook_subscriptions.connection_id
+          and c.connected_by = auth.uid()
+      )
+    )
+  );
 
 drop policy if exists int_audit_select on integrations.audit_events;
 create policy int_audit_select on integrations.audit_events for select to authenticated using (core.has_workspace_role(workspace_id, array['owner','admin']));
 drop policy if exists int_audit_insert on integrations.audit_events;
-create policy int_audit_insert on integrations.audit_events for insert to authenticated with check (core.is_workspace_member(workspace_id));
+create policy int_audit_insert on integrations.audit_events for insert to authenticated
+  with check (core.is_workspace_member(workspace_id) and (actor_user_id is null or actor_user_id = auth.uid()));
 
 -- updated_at triggers
 drop trigger if exists trg_set_updated_at on integrations.connections;

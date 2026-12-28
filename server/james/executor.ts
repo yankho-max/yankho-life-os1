@@ -213,7 +213,7 @@ export async function executeApprovedToolCall(params: {
           title: String(args.title ?? 'Untitled task').slice(0, 200),
           description: 'Created by James (server-executed)',
           status: 'todo',
-          priority: String(args.priority ?? 'medium'),
+          priority: args.priority === 'critical' ? 'urgent' : String(args.priority ?? 'medium'),
           due_at: dateToTimestamptz(args.dueDate),
           created_by: record.userId,
           source: 'james',

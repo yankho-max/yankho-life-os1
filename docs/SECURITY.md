@@ -4,7 +4,7 @@
    - Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are read on the client.
    - `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, and `ANTHROPIC_API_KEY` remain strictly server-side (`process.env`).
 2. **Row Level Security & Authorization**:
-   - Policies authorize strictly via `public.workspace_memberships` and `auth.uid()`.
+   - Policies authorize strictly via `public.workspace_members` and `auth.uid()`.
    - User-editable JWT metadata (`user_metadata`) is never trusted for access control.
    - `SECURITY DEFINER` helper functions lock `search_path`.
 3. **Yankho Intelligence Tool Enforcement**:
