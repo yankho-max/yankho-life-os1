@@ -33,10 +33,35 @@ Fixed during the audit before applying to live:
 4. **`0006_module_registry_seed.sql`**:
    - Added explicit `GRANT USAGE ON SCHEMA core` and read-only `GRANT SELECT` on `core.module_catalog`.
 
-## Compatibility Verification Required Before Applying
-Migrations `0001` and `0002` are **not** stored in this workspace and no database credentials are configured here. Before running `0003`–`0006` in the live Supabase SQL Editor:
-1. Verify `public.workspaces.id` is `uuid`.
-2. Verify `public.workspace_members` has columns `workspace_id` (`uuid`), `user_id` (`uuid`), and `role` (`text` or enum containing `'owner'`/`'admin'`).
-3. Run `0003` → `0004` → `0005` → `0006` in order inside a transaction or staging branch first.
-4. Expose schemas you query via PostgREST (**Settings → API → Exposed schemas**: `public, core, academics, finance, projects, wellness, life, knowledge, automation, intelligence, audit`).
-5. Re-run Supabase Security & Performance Advisors afterward.
+## Reconciled Live `public.*` Contract (`0001` / `0002`)
+`src/lib/supabaseSync.ts` matches the verified live columns without altering existing tables:
+
+| Table | `deleted_at` | `updated_at` | Actor column | Mapped app fields |
+| --- | --- | --- | --- | --- |
+| `public.tasks` | No (hard delete) | Yes | `created_by` | `notes -> description`, `dueDate -> due_at` (`timestamptz`), `completedAt -> completed_at`, `category`/`isDailyPriority` in `metadata`, `source` defaults `'app'`, `assigned_to` preserved if set |
+| `public.daily_plans` | No (hard delete) | Yes | `created_by` | `planDate -> plan_date`, `focusTheme -> theme`, `topPriorities -> priorities`, `reflection`, `schedule` & `energy_level` preserved if set |
+| `public.goals` | No (hard delete) | Yes | `created_by` | `progressPercent -> current_value / target_value` (`unit`), plus `metadata.progressPercent`, `start_date` preserved if set |
+| `public.habits` | No (hard delete) | Yes | `created_by` | `targetPerWeek -> target_per_period`, `category` in `metadata`, `description`/`start_date`/`end_date` preserved if set |
+| `public.habit_entries` | No (hard delete) | No | `recorded_by` | `habitId -> habit_id`, `completedOn -> entry_date`, `completedCount -> completed_count`, `note` preserved if set |
+
+Custom-schema tables (`0003`–`0005`):
+- Tables with `deleted_at` (soft delete): `academics.courses`, `academics.assessments`, `finance.transactions`, `projects.items`, `knowledge.notes`.
+- Append-only (`SELECT` + `INSERT` only, `isAppendOnly: true`): `intelligence.execution_logs`, `core.idempotency_keys`, `audit.events`.
+
+## Compatibility Verification Required Before Applying `0003`–`0006`
+Migrations `0001` and `0002` are **not** stored in this workspace and no live DB credentials are configured here. Before running `0003`–`0006` in the live Supabase SQL Editor:
+1. Inspect existing `CHECK` and `UNIQUE` constraints on `public.*`:
+   ```sql
+   select conrelid::regclass as table_name, conname, pg_get_constraintdef(oid)
+   from pg_constraint
+   where connamespace = 'public'::regnamespace
+     and contype in ('p','u','f','c')
+   order by table_name, contype, conname;
+   ```
+2. Verify `public.workspaces.id` is `uuid`, and `public.workspace_members` has `workspace_id` (`uuid`), `user_id` (`uuid`), and `role` (`text` or enum containing `'owner'`/`'admin'`).
+3. Verify `public.tasks.status` accepts `'todo'`, `'in_progress'`, `'done'` and `public.goals.status` / `public.habits.cadence` match the app enums.
+4. Verify `public.daily_plans` and `public.habit_entries` unique constraints match offline upsert behavior (`onConflict: 'id'`).
+5. Run `0003` → `0004` → `0005` → `0006` in order inside a staging branch or transaction first.
+6. Expose schemas in **Supabase Dashboard → Settings → API → Exposed schemas**: `public, core, academics, finance, projects, wellness, life, knowledge, automation, intelligence, audit`.
+7. Re-run Supabase Security & Performance Advisors afterward.
+

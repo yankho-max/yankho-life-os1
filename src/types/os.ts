@@ -31,6 +31,10 @@ export interface Task extends BaseEntity {
   dueDate: string | null;
   isDailyPriority: boolean;
   notes: string;
+  completedAt?: string | null;
+  assignedTo?: string | null;
+  source?: string | null;
+  metadata?: Record<string, unknown>;
 }
 
 export interface DailyPlan extends BaseEntity {
@@ -38,6 +42,8 @@ export interface DailyPlan extends BaseEntity {
   focusTheme: string;
   topPriorities: string[];
   reflection: string;
+  schedule?: unknown;
+  energyLevel?: number | null;
 }
 
 export interface Goal extends BaseEntity {
@@ -47,6 +53,11 @@ export interface Goal extends BaseEntity {
   progressPercent: number;
   targetDate: string | null;
   description: string;
+  targetValue?: number | null;
+  currentValue?: number | null;
+  unit?: string | null;
+  startDate?: string | null;
+  metadata?: Record<string, unknown>;
 }
 
 export interface Habit extends BaseEntity {
@@ -55,11 +66,18 @@ export interface Habit extends BaseEntity {
   cadence: 'daily' | 'weekly';
   targetPerWeek: number;
   isActive: boolean;
+  description?: string;
+  startDate?: string | null;
+  endDate?: string | null;
+  metadata?: Record<string, unknown>;
 }
 
 export interface HabitEntry extends BaseEntity {
   habitId: string;
   completedOn: string; // YYYY-MM-DD
+  completedCount?: number;
+  note?: string;
+  recordedBy?: string | null;
 }
 
 export interface Course extends BaseEntity {

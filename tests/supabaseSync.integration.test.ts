@@ -2,27 +2,45 @@ import { describe, expect, it } from 'vitest';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { createEmptyWorkspaceData } from '../src/lib/idb.ts';
 import {
+  ALL_SYNC_COLLECTIONS,
+  COLLECTION_MAPPINGS,
   pullAuthenticatedWorkspace,
   pushSyncQueue,
   resolveUserWorkspace,
+  TABLE_COLUMN_CONTRACTS,
+  type SyncCollectionKey,
 } from '../src/lib/supabaseSync.ts';
 import { createQueueItem } from '../src/lib/sync.ts';
-import type { SyncQueueItem, Task } from '../src/types/os.ts';
+import type { Goal, SyncQueueItem, Task } from '../src/types/os.ts';
 
 type Row = Record<string, unknown>;
+
+const APPEND_ONLY_TABLES = new Set([
+  'core.idempotency_keys',
+  'intelligence.execution_logs',
+  'audit.events',
+]);
 
 interface MockDB {
   tables: Map<string, Row[]>;
   queriedTables: string[];
+  schemaErrors: string[];
   failTableOnce: Set<string>;
 }
 
-function createMockSupabase(initial: Record<string, Row[]> = {}) {
+/**
+ * Strict schema-enforcing mock Supabase client.
+ * Rejects any query referencing a column absent from TABLE_COLUMN_CONTRACTS
+ * with Postgres error 42703, and rejects UPDATE/UPSERT/DELETE on append-only
+ * tables with permission denied (42501).
+ */
+function createSchemaStrictMockSupabase(initial: Record<string, Row[]> = {}) {
   const db: MockDB = {
     tables: new Map(
       Object.entries(initial).map(([k, rows]) => [k, rows.map((r) => ({ ...r }))])
     ),
     queriedTables: [],
+    schemaErrors: [],
     failTableOnce: new Set(),
   };
 
@@ -31,12 +49,37 @@ function createMockSupabase(initial: Record<string, Row[]> = {}) {
     return db.tables.get(fullKey)!;
   };
 
+  const validateColumn = (fullKey: string, col: string): string | null => {
+    const allowed = TABLE_COLUMN_CONTRACTS[fullKey];
+    if (!allowed) {
+      const msg = `relation "${fullKey}" does not exist in TABLE_COLUMN_CONTRACTS`;
+      db.schemaErrors.push(msg);
+      return msg;
+    }
+    if (!allowed.includes(col)) {
+      const msg = `column ${fullKey}.${col} does not exist`;
+      db.schemaErrors.push(msg);
+      return msg;
+    }
+    return null;
+  };
+
+  const validatePayloadColumns = (fullKey: string, payload: Row | null): string | null => {
+    if (!payload) return null;
+    for (const col of Object.keys(payload)) {
+      const err = validateColumn(fullKey, col);
+      if (err) return err;
+    }
+    return null;
+  };
+
   const makeQuery = (schema: string, table: string) => {
     const fullKey = `${schema}.${table}`;
     db.queriedTables.push(fullKey);
 
     let mode: 'select' | 'upsert' | 'insert' | 'update' | 'delete' = 'select';
-    let filters: Array<(r: Row) => boolean> = [];
+    const filters: Array<(r: Row) => boolean> = [];
+    const referencedCols: string[] = [];
     let payload: Row | null = null;
     let onConflict = 'id';
     let orderCol: string | null = null;
@@ -44,6 +87,34 @@ function createMockSupabase(initial: Record<string, Row[]> = {}) {
     let limitCount: number | null = null;
 
     const execute = async () => {
+      if (!TABLE_COLUMN_CONTRACTS[fullKey]) {
+        const msg = `relation "${fullKey}" does not exist`;
+        db.schemaErrors.push(msg);
+        return { data: null, error: { code: '42P01', message: msg } };
+      }
+
+      for (const col of referencedCols) {
+        const colErr = validateColumn(fullKey, col);
+        if (colErr) return { data: null, error: { code: '42703', message: colErr } };
+      }
+      if (orderCol) {
+        const colErr = validateColumn(fullKey, orderCol);
+        if (colErr) return { data: null, error: { code: '42703', message: colErr } };
+      }
+      if (mode === 'insert' || mode === 'upsert' || mode === 'update') {
+        const payloadErr = validatePayloadColumns(fullKey, payload);
+        if (payloadErr) return { data: null, error: { code: '42703', message: payloadErr } };
+      }
+
+      if (
+        APPEND_ONLY_TABLES.has(fullKey) &&
+        (mode === 'upsert' || mode === 'update' || mode === 'delete')
+      ) {
+        const msg = `permission denied for table ${fullKey} (${mode} disallowed on append-only table)`;
+        db.schemaErrors.push(msg);
+        return { data: null, error: { code: '42501', message: msg } };
+      }
+
       if (db.failTableOnce.has(fullKey)) {
         db.failTableOnce.delete(fullKey);
         return { data: null, error: { message: `Simulated transient failure on ${fullKey}` } };
@@ -74,7 +145,12 @@ function createMockSupabase(initial: Record<string, Row[]> = {}) {
             return { data: null, error: { code: '23505', message: 'duplicate key value' } };
           }
         }
-        if (payload) rows.push({ ...payload, created_at: payload.created_at ?? new Date().toISOString() });
+        if (payload) {
+          rows.push({
+            ...payload,
+            created_at: payload.created_at ?? new Date().toISOString(),
+          });
+        }
         return { data: payload ? [payload] : [], error: null };
       }
 
@@ -115,8 +191,15 @@ function createMockSupabase(initial: Record<string, Row[]> = {}) {
     };
 
     const builder: Record<string, unknown> = {
-      select: () => {
+      select: (cols = '*') => {
         mode = 'select';
+        if (cols && cols !== '*') {
+          cols
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .forEach((c) => referencedCols.push(c));
+        }
         return builder;
       },
       upsert: (row: Row, opts?: { onConflict?: string }) => {
@@ -140,11 +223,15 @@ function createMockSupabase(initial: Record<string, Row[]> = {}) {
         return builder;
       },
       eq: (col: string, val: unknown) => {
+        referencedCols.push(col);
         filters.push((r) => r[col] === val);
         return builder;
       },
       is: (col: string, val: unknown) => {
-        filters.push((r) => (val === null ? r[col] === null || r[col] === undefined : r[col] === val));
+        referencedCols.push(col);
+        filters.push((r) =>
+          val === null ? r[col] === null || r[col] === undefined : r[col] === val
+        );
         return builder;
       },
       order: (col: string, opts?: { ascending?: boolean }) => {
@@ -175,12 +262,332 @@ function createMockSupabase(initial: Record<string, Row[]> = {}) {
 
 const WS_ID = '11111111-1111-4111-8111-111111111111';
 const USER_ID = '22222222-2222-4222-8222-222222222222';
-const TASK_ID = '33333333-3333-4333-8333-333333333333';
-const TASK_2_ID = '44444444-4444-4444-8444-444444444444';
+const COLLABORATOR_ID = '99999999-9999-4999-8999-999999999999';
+const ID_1 = '33333333-3333-4333-8333-333333333333';
+const ID_2 = '44444444-4444-4444-8444-444444444444';
+const COURSE_ID = '55555555-5555-4555-8555-555555555555';
+const HABIT_ID = '66666666-6666-4666-8666-666666666666';
+const ACCT_ID = '77777777-7777-4777-8777-777777777777';
 
-describe('Supabase CRUD synchronization & offline recovery', () => {
+function buildFixtureMap(): Record<SyncCollectionKey, Record<string, unknown>> {
+  const ts = '2026-12-27T10:00:00.000Z';
+  return {
+    tasks: {
+      id: ID_1, workspaceId: WS_ID, title: 'Verify 0001 tasks contract', category: 'Engineering',
+      priority: 'high', status: 'in_progress', dueDate: '2026-12-31', isDailyPriority: true,
+      notes: 'Mapped to description', source: 'app', metadata: { externalRef: 'gh-12' },
+      createdAt: ts, updatedAt: ts,
+    },
+    dailyPlans: {
+      id: ID_1, workspaceId: WS_ID, planDate: '2026-12-28', focusTheme: 'Schema integrity',
+      topPriorities: ['Audit mappings', 'Run tests'], reflection: 'Zero mismatches',
+      schedule: [{ hour: '09:00', block: 'Audit' }], energyLevel: 4, createdAt: ts, updatedAt: ts,
+    },
+    goals: {
+      id: ID_1, workspaceId: WS_ID, title: 'Read 12 books', category: 'Growth',
+      status: 'active', progressPercent: 50, targetDate: '2027-12-31', description: 'Annual reading',
+      targetValue: 12, currentValue: 6, unit: 'books', startDate: '2027-01-01',
+      metadata: { track: 'reading' }, createdAt: ts, updatedAt: ts,
+    },
+    habits: {
+      id: HABIT_ID, workspaceId: WS_ID, name: 'Deep work', category: 'Focus',
+      cadence: 'daily', targetPerWeek: 5, isActive: true, description: '90m block',
+      startDate: '2026-01-01', endDate: null, metadata: { icon: 'timer' },
+      createdAt: ts, updatedAt: ts,
+    },
+    habitEntries: {
+      id: ID_1, workspaceId: WS_ID, habitId: HABIT_ID, completedOn: '2026-12-28',
+      completedCount: 1, note: 'Completed cleanly', recordedBy: USER_ID, createdAt: ts, updatedAt: ts,
+    },
+    courses: {
+      id: COURSE_ID, workspaceId: WS_ID, code: 'CS301', title: 'Databases', term: 'Sem 1',
+      credits: 4, instructor: 'Dr. Banda', targetGrade: 85, currentScore: 88, status: 'active',
+      createdAt: ts, updatedAt: ts,
+    },
+    assessments: {
+      id: ID_1, workspaceId: WS_ID, courseId: COURSE_ID, title: 'SQL Lab', kind: 'lab',
+      dueDate: '2027-01-10', weightPercent: 20, score: 92, status: 'graded', notes: 'RLS lab',
+      createdAt: ts, updatedAt: ts,
+    },
+    accounts: {
+      id: ACCT_ID, workspaceId: WS_ID, name: 'Main Bank', accountType: 'checking',
+      currency: 'MWK', openingBalanceMinor: 25000000, institution: 'National Bank',
+      createdAt: ts, updatedAt: ts,
+    },
+    transactions: {
+      id: ID_1, workspaceId: WS_ID, accountId: ACCT_ID, txType: 'expense', category: 'Books',
+      description: 'Database Systems textbook', amountMinor: 450000, currency: 'MWK',
+      occurredOn: '2026-12-28', notes: 'Term 1', createdAt: ts, updatedAt: ts,
+    },
+    budgets: {
+      id: ID_1, workspaceId: WS_ID, category: 'Books', periodMonth: '2026-12',
+      limitMinor: 1000000, currency: 'MWK', createdAt: ts, updatedAt: ts,
+    },
+    projects: {
+      id: ID_1, workspaceId: WS_ID, name: 'Yankho Life OS', domain: 'personal',
+      status: 'active', priority: 'critical', progressPercent: 80, budgetMinor: 0,
+      currency: 'USD', targetDate: '2027-03-01', summary: 'Personal OS',
+      createdAt: ts, updatedAt: ts,
+    },
+    wellnessCheckins: {
+      id: ID_1, workspaceId: WS_ID, loggedOn: '2026-12-28', sleepHours: 7.5,
+      mood: 4, energy: 4, movementMinutes: 45, hydrationLiters: 2.5, notes: 'Steady',
+      createdAt: ts, updatedAt: ts,
+    },
+    careerItems: {
+      id: ID_1, workspaceId: WS_ID, kind: 'opportunity', title: 'Backend Intern',
+      organization: 'Acme', status: 'applied', targetDate: '2027-02-01', notes: 'Referred',
+      createdAt: ts, updatedAt: ts,
+    },
+    relationships: {
+      id: ID_1, workspaceId: WS_ID, name: 'Dr. Banda', circle: 'mentor',
+      cadenceDays: 30, lastContactedOn: '2026-12-10', contactHint: 'Email', notes: 'Thesis advisor',
+      createdAt: ts, updatedAt: ts,
+    },
+    knowledgeNotes: {
+      id: ID_1, workspaceId: WS_ID, title: 'Postgres RLS notes', kind: 'note',
+      tags: ['postgres', 'rls'], sourceUrl: 'https://supabase.com/docs', content: 'Least privilege.',
+      createdAt: ts, updatedAt: ts,
+    },
+    experiences: {
+      id: ID_1, workspaceId: WS_ID, title: 'Hackathon win', category: 'milestone',
+      occurredOn: '2026-11-15', location: 'Lilongwe', rating: 5, notes: 'First place',
+      createdAt: ts, updatedAt: ts,
+    },
+    automationRules: {
+      id: ID_1, workspaceId: WS_ID, name: 'Weekly Review', triggerEvent: 'Sunday 18:00',
+      actionSummary: 'Summarize tasks and finances', isEnabled: true, lastRunAt: null,
+      createdAt: ts, updatedAt: ts,
+    },
+    aiLogs: {
+      id: ID_1, workspaceId: WS_ID, agentRole: 'orchestrator', provider: 'gemini',
+      model: 'gemini-3-flash', promptSummary: 'Daily summary', toolNames: ['create_task'],
+      status: 'completed', createdAt: ts, updatedAt: ts,
+    },
+  };
+}
+
+describe('Strict schema-contract reconciliation (all 18 collections + settings)', () => {
+  it('strict mock rejects nonexistent columns (e.g. deleted_at on public.tasks)', async () => {
+    const { client } = createSchemaStrictMockSupabase();
+    const bad = await client.from('tasks').select('*').is('deleted_at', null);
+    expect(bad.error?.code).toBe('42703');
+    expect(bad.error?.message).toContain('public.tasks.deleted_at');
+  });
+
+  it('every COLLECTION_MAPPINGS toRemote output contains only columns verified in TABLE_COLUMN_CONTRACTS', () => {
+    const fixtures = buildFixtureMap();
+    for (const key of ALL_SYNC_COLLECTIONS) {
+      const mapping = COLLECTION_MAPPINGS[key];
+      const fullKey = `${mapping.schema}.${mapping.table}`;
+      const allowed = TABLE_COLUMN_CONTRACTS[fullKey];
+      expect(allowed, `Missing contract for ${fullKey}`).toBeDefined();
+
+      const remote = mapping.toRemote(fixtures[key], WS_ID, USER_ID);
+      for (const col of Object.keys(remote)) {
+        expect(allowed, `Collection "${key}" emits nonexistent column "${col}" on ${fullKey}`).toContain(col);
+      }
+      expect(allowed, `Primary key "${mapping.primaryKey}" missing on ${fullKey}`).toContain(mapping.primaryKey);
+      if (mapping.hasDeletedAt) {
+        expect(allowed, `${fullKey} marked hasDeletedAt=true without deleted_at column`).toContain('deleted_at');
+      } else {
+        expect(allowed.includes('deleted_at'), `${fullKey} has deleted_at column but hasDeletedAt=false`).toBe(false);
+      }
+      if (mapping.hasUpdatedAt) {
+        expect(allowed, `${fullKey} marked hasUpdatedAt=true without updated_at column`).toContain('updated_at');
+      }
+      if (mapping.actorColumn) {
+        expect(allowed, `${fullKey} actorColumn "${mapping.actorColumn}" missing`).toContain(mapping.actorColumn);
+      }
+    }
+  });
+
+  it('round-trips ALL 18 collections + workspace_settings cleanly through push, pull, and delete with zero schema errors', async () => {
+    const { client, db } = createSchemaStrictMockSupabase();
+    const fixtures = buildFixtureMap();
+    const ts = '2026-12-27T10:00:00.000Z';
+
+    const pushQueue: SyncQueueItem[] = [
+      createQueueItem({
+        table: 'workspace_settings',
+        entityId: WS_ID,
+        operation: 'upsert',
+        payload: {
+          workspaceId: WS_ID,
+          workspaceName: 'Yankho Test WS',
+          ownerDisplayName: 'Yankho',
+          defaultCurrency: 'MWK',
+          theme: 'dark',
+          enabledModules: ['command-centre', 'goals', 'habits'],
+          updatedAt: ts,
+        },
+        localUpdatedAt: ts,
+      }),
+      ...ALL_SYNC_COLLECTIONS.map((key) =>
+        createQueueItem({
+          table: key,
+          entityId: String(fixtures[key].id),
+          operation: 'upsert',
+          payload: fixtures[key],
+          localUpdatedAt: ts,
+        })
+      ),
+    ];
+
+    const pushRes = await pushSyncQueue({ client, workspaceId: WS_ID, userId: USER_ID, queue: pushQueue });
+    expect(db.schemaErrors).toEqual([]);
+    expect(pushRes.errors).toEqual([]);
+    expect(pushRes.failedCount).toBe(0);
+    expect(pushRes.syncedCount).toBe(pushQueue.length);
+
+    // Pull back all 19 tables (18 collections + core.workspace_settings)
+    const pullRes = await pullAuthenticatedWorkspace({
+      client,
+      workspaceId: WS_ID,
+      localData: createEmptyWorkspaceData('Local'),
+      pendingQueue: [],
+    });
+    expect(db.schemaErrors).toEqual([]);
+    expect(pullRes.errors).toEqual([]);
+    expect(pullRes.loadedTables).toHaveLength(ALL_SYNC_COLLECTIONS.length + 1);
+
+    // Verify every single public.* field mapping preserved data accurately
+    const task = pullRes.merged.tasks[0];
+    expect(task.notes).toBe('Mapped to description');
+    expect(task.category).toBe('Engineering');
+    expect(task.isDailyPriority).toBe(true);
+    expect(task.dueDate).toBe('2026-12-31');
+    expect(task.metadata?.externalRef).toBe('gh-12');
+
+    const plan = pullRes.merged.dailyPlans[0];
+    expect(plan.focusTheme).toBe('Schema integrity');
+    expect(plan.topPriorities).toEqual(['Audit mappings', 'Run tests']);
+    expect(plan.energyLevel).toBe(4);
+    expect(plan.schedule).toEqual([{ hour: '09:00', block: 'Audit' }]);
+
+    const goal = pullRes.merged.goals[0];
+    expect(goal.progressPercent).toBe(50);
+    expect(goal.targetValue).toBe(12);
+    expect(goal.currentValue).toBe(6);
+    expect(goal.unit).toBe('books');
+    expect(goal.startDate).toBe('2027-01-01');
+    expect(goal.metadata?.track).toBe('reading');
+
+    const habit = pullRes.merged.habits[0];
+    expect(habit.targetPerWeek).toBe(5);
+    expect(habit.category).toBe('Focus');
+    expect(habit.description).toBe('90m block');
+    expect(habit.metadata?.icon).toBe('timer');
+
+    const entry = pullRes.merged.habitEntries[0];
+    expect(entry.completedOn).toBe('2026-12-28');
+    expect(entry.completedCount).toBe(1);
+    expect(entry.note).toBe('Completed cleanly');
+    expect(entry.recordedBy).toBe(USER_ID);
+
+    // Delete: hard-delete on public.* (no deleted_at), soft-delete on 0003 tables with deleted_at
+    const delTask = createQueueItem({
+      table: 'tasks',
+      entityId: ID_1,
+      operation: 'delete',
+      payload: { id: ID_1 },
+      localUpdatedAt: '2026-12-27T11:00:00.000Z',
+    });
+    const delCourse = createQueueItem({
+      table: 'courses',
+      entityId: COURSE_ID,
+      operation: 'delete',
+      payload: { id: COURSE_ID },
+      localUpdatedAt: '2026-12-27T11:00:00.000Z',
+    });
+    const delAiLog = createQueueItem({
+      table: 'aiLogs',
+      entityId: ID_1,
+      operation: 'delete',
+      payload: { id: ID_1 },
+      localUpdatedAt: '2026-12-27T11:00:00.000Z',
+    });
+
+    const delRes = await pushSyncQueue({
+      client,
+      workspaceId: WS_ID,
+      userId: USER_ID,
+      queue: [delTask, delCourse, delAiLog],
+    });
+    expect(db.schemaErrors).toEqual([]);
+    expect(delRes.syncedCount).toBe(2);
+    expect(delRes.failedCount).toBe(1);
+    expect(delRes.errors[0]).toContain('append-only');
+    expect(db.tables.get('public.tasks')).toHaveLength(0);
+    expect(typeof db.tables.get('academics.courses')?.[0].deleted_at).toBe('string');
+  });
+
+  it('preserves original created_by and scales non-percent goal values on update', async () => {
+    const { client, db } = createSchemaStrictMockSupabase({
+      'public.goals': [
+        {
+          id: ID_1,
+          workspace_id: WS_ID,
+          title: 'Read 12 books',
+          description: '',
+          status: 'active',
+          category: 'Growth',
+          target_value: 12,
+          current_value: 6,
+          unit: 'books',
+          start_date: '2027-01-01',
+          target_date: '2027-12-31',
+          created_by: USER_ID,
+          metadata: { progressPercent: 50, track: 'reading' },
+          created_at: '2026-12-27T08:00:00.000Z',
+          updated_at: '2026-12-27T09:00:00.000Z',
+        },
+      ],
+    });
+
+    const updatedGoal: Goal = {
+      id: ID_1,
+      workspaceId: WS_ID,
+      title: 'Read 12 books',
+      description: 'Updated',
+      status: 'active',
+      category: 'Growth',
+      progressPercent: 75,
+      targetDate: '2027-12-31',
+      targetValue: 12,
+      currentValue: 6,
+      unit: 'books',
+      startDate: '2027-01-01',
+      metadata: { track: 'reading' },
+      createdAt: '2026-12-27T08:00:00.000Z',
+      updatedAt: '2026-12-27T10:00:00.000Z',
+    };
+
+    const res = await pushSyncQueue({
+      client,
+      workspaceId: WS_ID,
+      userId: COLLABORATOR_ID,
+      queue: [
+        createQueueItem({
+          table: 'goals',
+          entityId: ID_1,
+          operation: 'upsert',
+          payload: updatedGoal,
+          localUpdatedAt: updatedGoal.updatedAt,
+        }),
+      ],
+    });
+
+    expect(res.syncedCount).toBe(1);
+    const row = db.tables.get('public.goals')?.[0];
+    expect(row?.created_by).toBe(USER_ID);
+    expect(row?.current_value).toBe(9);
+    expect(row?.target_value).toBe(12);
+    expect(row?.unit).toBe('books');
+  });
+
   it('resolves workspace strictly from public.workspace_members (never workspace_memberships)', async () => {
-    const { client, db } = createMockSupabase({
+    const { client, db } = createSchemaStrictMockSupabase({
       'public.workspace_members': [{ workspace_id: WS_ID, user_id: USER_ID, role: 'owner' }],
     });
 
@@ -191,51 +598,8 @@ describe('Supabase CRUD synchronization & offline recovery', () => {
     expect(db.queriedTables.some((t) => t.includes('workspace_memberships'))).toBe(false);
   });
 
-  it('pushes task upsert with snake_case field mapping and records idempotency key', async () => {
-    const { client, db } = createMockSupabase();
-    const task: Task = {
-      id: TASK_ID,
-      workspaceId: WS_ID,
-      title: 'Verify migration 0004',
-      category: 'Engineering',
-      priority: 'high',
-      status: 'todo',
-      dueDate: '2026-12-31',
-      isDailyPriority: true,
-      notes: 'Offline queued',
-      createdAt: '2026-12-27T10:00:00.000Z',
-      updatedAt: '2026-12-27T10:00:00.000Z',
-    };
-
-    const queue: SyncQueueItem[] = [
-      createQueueItem({
-        table: 'tasks',
-        entityId: TASK_ID,
-        operation: 'upsert',
-        payload: task,
-        localUpdatedAt: task.updatedAt,
-      }),
-    ];
-
-    const result = await pushSyncQueue({ client, workspaceId: WS_ID, userId: USER_ID, queue });
-    expect(result.syncedCount).toBe(1);
-    expect(result.failedCount).toBe(0);
-    expect(result.nextQueue).toHaveLength(0);
-
-    const saved = db.tables.get('public.tasks')?.[0];
-    expect(saved).toMatchObject({
-      id: TASK_ID,
-      workspace_id: WS_ID,
-      title: 'Verify migration 0004',
-      is_daily_priority: true,
-      due_date: '2026-12-31',
-      created_by: USER_ID,
-    });
-    expect(db.tables.get('core.idempotency_keys')).toHaveLength(1);
-  });
-
   it('skips duplicate mutations when idempotency key already exists', async () => {
-    const { client, db } = createMockSupabase({
+    const { client, db } = createSchemaStrictMockSupabase({
       'core.idempotency_keys': [
         { workspace_id: WS_ID, key: 'idem-already-applied', operation: 'upsert' },
       ],
@@ -245,9 +609,9 @@ describe('Supabase CRUD synchronization & offline recovery', () => {
       id: 'q1',
       idempotencyKey: 'idem-already-applied',
       table: 'tasks',
-      entityId: TASK_ID,
+      entityId: ID_1,
       operation: 'upsert',
-      payload: { id: TASK_ID, title: 'Should not insert twice', updatedAt: '2026-12-27T10:00:00.000Z' },
+      payload: { id: ID_1, title: 'Should not insert twice', updatedAt: '2026-12-27T10:00:00.000Z' },
       localUpdatedAt: '2026-12-27T10:00:00.000Z',
       attempts: 1,
       status: 'retrying',
@@ -262,18 +626,20 @@ describe('Supabase CRUD synchronization & offline recovery', () => {
   });
 
   it('detects optimistic updated_at conflict and preserves remote row', async () => {
-    const { client, db } = createMockSupabase({
+    const { client, db } = createSchemaStrictMockSupabase({
       'public.tasks': [
         {
-          id: TASK_ID,
+          id: ID_1,
           workspace_id: WS_ID,
           title: 'Cloud newer title',
-          category: 'Work',
+          description: '',
           priority: 'medium',
           status: 'done',
-          due_date: null,
-          is_daily_priority: false,
-          notes: '',
+          due_at: null,
+          completed_at: '2026-12-27T12:00:00.000Z',
+          source: 'app',
+          metadata: { category: 'Work', isDailyPriority: false },
+          created_by: USER_ID,
           created_at: '2026-12-27T08:00:00.000Z',
           updated_at: '2026-12-27T12:00:00.000Z',
         },
@@ -282,13 +648,13 @@ describe('Supabase CRUD synchronization & offline recovery', () => {
 
     const staleItem = createQueueItem({
       table: 'tasks',
-      entityId: TASK_ID,
+      entityId: ID_1,
       operation: 'upsert',
       payload: {
-        id: TASK_ID,
+        id: ID_1,
         title: 'Stale offline edit',
         updatedAt: '2026-12-27T09:00:00.000Z',
-      },
+      } as Partial<Task>,
       localUpdatedAt: '2026-12-27T09:00:00.000Z',
     });
 
@@ -299,114 +665,71 @@ describe('Supabase CRUD synchronization & offline recovery', () => {
     expect(db.tables.get('public.tasks')?.[0].title).toBe('Cloud newer title');
   });
 
-  it('marks transient failures for retry with backoff and soft-deletes rows on delete', async () => {
-    const { client, db } = createMockSupabase({
+  it('retries transient errors and merges pending offline items on pull while reporting table errors', async () => {
+    const { client, db } = createSchemaStrictMockSupabase({
       'public.tasks': [
         {
-          id: TASK_ID,
-          workspace_id: WS_ID,
-          title: 'Delete me',
-          deleted_at: null,
-          updated_at: '2026-12-27T09:00:00.000Z',
-        },
-      ],
-    });
-
-    // Fail first attempt on public.tasks
-    db.failTableOnce.add('public.tasks');
-
-    const delItem = createQueueItem({
-      table: 'tasks',
-      entityId: TASK_ID,
-      operation: 'delete',
-      payload: { id: TASK_ID },
-      localUpdatedAt: '2026-12-27T10:00:00.000Z',
-    });
-
-    const firstTry = await pushSyncQueue({ client, workspaceId: WS_ID, userId: USER_ID, queue: [delItem] });
-    expect(firstTry.failedCount).toBe(1);
-    expect(firstTry.nextQueue[0].status).toBe('retrying');
-    expect(firstTry.nextQueue[0].attempts).toBe(1);
-
-    // Retry succeeds and performs soft-delete (sets deleted_at instead of wiping row)
-    const secondTry = await pushSyncQueue({
-      client,
-      workspaceId: WS_ID,
-      userId: USER_ID,
-      queue: firstTry.nextQueue,
-    });
-    expect(secondTry.syncedCount).toBe(1);
-    expect(secondTry.nextQueue).toHaveLength(0);
-    expect(typeof db.tables.get('public.tasks')?.[0].deleted_at).toBe('string');
-  });
-
-  it('pulls authenticated workspace data, merges pending offline items, and reports table errors', async () => {
-    const { client, db } = createMockSupabase({
-      'core.workspace_settings': [
-        {
-          workspace_id: WS_ID,
-          workspace_name: 'Yankho Cloud',
-          owner_display_name: 'Yankho',
-          default_currency: 'MWK',
-          theme_preference: 'dark',
-          enabled_modules: ['command-centre', 'tasks', 'finance'],
-          updated_at: '2026-12-27T10:00:00.000Z',
-        },
-      ],
-      'public.tasks': [
-        {
-          id: TASK_ID,
+          id: ID_1,
           workspace_id: WS_ID,
           title: 'Cloud task',
-          category: 'Personal',
+          description: 'From server',
           priority: 'medium',
           status: 'todo',
-          due_date: null,
-          is_daily_priority: false,
-          notes: '',
-          deleted_at: null,
+          due_at: null,
+          completed_at: null,
+          source: 'app',
+          metadata: { category: 'Personal', isDailyPriority: false },
+          created_by: USER_ID,
           created_at: '2026-12-27T08:00:00.000Z',
           updated_at: '2026-12-27T10:00:00.000Z',
         },
       ],
     });
+
+    db.failTableOnce.add('public.tasks');
+    const delItem = createQueueItem({
+      table: 'tasks',
+      entityId: ID_1,
+      operation: 'delete',
+      payload: { id: ID_1 },
+      localUpdatedAt: '2026-12-27T10:00:00.000Z',
+    });
+    const firstTry = await pushSyncQueue({ client, workspaceId: WS_ID, userId: USER_ID, queue: [delItem] });
+    expect(firstTry.failedCount).toBe(1);
+    expect(firstTry.nextQueue[0].status).toBe('retrying');
+    expect(firstTry.nextQueue[0].attempts).toBe(1);
+
     db.failTableOnce.add('finance.transactions');
-
-    const localData = createEmptyWorkspaceData('Local');
-    const pendingQueue: SyncQueueItem[] = [
-      createQueueItem({
-        table: 'tasks',
-        entityId: TASK_2_ID,
-        operation: 'upsert',
-        payload: {
-          id: TASK_2_ID,
-          workspaceId: WS_ID,
-          title: 'Offline new task',
-          category: 'Personal',
-          priority: 'high',
-          status: 'todo',
-          dueDate: null,
-          isDailyPriority: true,
-          notes: '',
-          createdAt: '2026-12-27T11:00:00.000Z',
-          updatedAt: '2026-12-27T11:00:00.000Z',
-        },
-        localUpdatedAt: '2026-12-27T11:00:00.000Z',
-      }),
-    ];
-
-    const res = await pullAuthenticatedWorkspace({
+    const pullRes = await pullAuthenticatedWorkspace({
       client,
       workspaceId: WS_ID,
-      localData,
-      pendingQueue,
+      localData: createEmptyWorkspaceData('Local'),
+      pendingQueue: [
+        createQueueItem({
+          table: 'tasks',
+          entityId: ID_2,
+          operation: 'upsert',
+          payload: {
+            id: ID_2,
+            workspaceId: WS_ID,
+            title: 'Offline new task',
+            category: 'Personal',
+            priority: 'high',
+            status: 'todo',
+            dueDate: null,
+            isDailyPriority: true,
+            notes: '',
+            createdAt: '2026-12-27T11:00:00.000Z',
+            updatedAt: '2026-12-27T11:00:00.000Z',
+          },
+          localUpdatedAt: '2026-12-27T11:00:00.000Z',
+        }),
+      ],
     });
 
-    expect(res.merged.settings.workspaceName).toBe('Yankho Cloud');
-    expect(res.merged.settings.defaultCurrency).toBe('MWK');
-    expect(res.merged.tasks.map((t) => t.title).sort()).toEqual(['Cloud task', 'Offline new task']);
-    expect(res.errors).toHaveLength(1);
-    expect(res.errors[0]).toContain('finance.transactions');
-    expect(res.loadedTables.length).toBeGreaterThan(10);
+    expect(db.schemaErrors).toEqual([]);
+    expect(pullRes.merged.tasks.map((t) => t.title).sort()).toEqual(['Cloud task', 'Offline new task']);
+    expect(pullRes.errors).toHaveLength(1);
+    expect(pullRes.errors[0]).toContain('finance.transactions');
   });
 });

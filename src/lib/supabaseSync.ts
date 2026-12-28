@@ -3,18 +3,14 @@ import { detectConflict, getRetryDelayMs } from './sync.ts';
 import type {
   AIExecutionLog,
   Assessment,
-  AutomationRule,
-  Budget,
   CareerItem,
   Course,
   CurrencyCode,
-  DailyPlan,
   ExperienceItem,
   FinanceAccount,
   FinanceTransaction,
   Goal,
   Habit,
-  HabitEntry,
   KnowledgeNote,
   ModuleSlug,
   Priority,
@@ -23,7 +19,6 @@ import type {
   SyncConflict,
   SyncQueueItem,
   Task,
-  WellnessCheckin,
   WorkspaceData,
   WorkspaceSettings,
 } from '../types/os.ts';
@@ -52,15 +47,119 @@ export interface TableMapping<T extends Record<string, unknown> = Record<string,
   schema: string;
   table: string;
   primaryKey: string;
+  /** Exact column name storing acting user UUID on insert, or null if absent. */
+  actorColumn: string | null;
   hasDeletedAt: boolean;
-  hasCreatedBy: boolean;
   hasUpdatedAt: boolean;
+  /** True for append-only tables (SELECT + INSERT only; no UPDATE/DELETE RLS grant). */
+  isAppendOnly: boolean;
   toRemote: (local: T, workspaceId: string, userId: string) => Record<string, unknown>;
   fromRemote: (row: Record<string, unknown>) => T;
 }
 
+/**
+ * Authoritative live/migration column inventory used by automated contract tests.
+ * - public.* columns match verified live migrations 0001 and 0002.
+ * - Custom schema tables match migrations 0003–0005.
+ */
+export const TABLE_COLUMN_CONTRACTS: Record<string, readonly string[]> = {
+  // Verified live tables (0001_life_os_core_foundation / 0002_core_indexes_and_policy_hardening)
+  'public.workspace_members': ['workspace_id', 'user_id', 'role'],
+  'public.tasks': [
+    'id', 'workspace_id', 'title', 'description', 'status', 'priority',
+    'due_at', 'completed_at', 'created_by', 'assigned_to', 'source',
+    'metadata', 'created_at', 'updated_at',
+  ],
+  'public.daily_plans': [
+    'id', 'workspace_id', 'plan_date', 'theme', 'priorities', 'schedule',
+    'reflection', 'energy_level', 'created_by', 'created_at', 'updated_at',
+  ],
+  'public.goals': [
+    'id', 'workspace_id', 'title', 'description', 'status', 'category',
+    'target_value', 'current_value', 'unit', 'start_date', 'target_date',
+    'created_by', 'metadata', 'created_at', 'updated_at',
+  ],
+  'public.habits': [
+    'id', 'workspace_id', 'name', 'description', 'cadence', 'target_per_period',
+    'is_active', 'start_date', 'end_date', 'created_by', 'metadata',
+    'created_at', 'updated_at',
+  ],
+  'public.habit_entries': [
+    'id', 'workspace_id', 'habit_id', 'entry_date', 'completed_count',
+    'note', 'recorded_by', 'created_at',
+  ],
+  // Migration 0003–0005 tables
+  'core.workspace_settings': [
+    'workspace_id', 'workspace_name', 'default_currency', 'timezone',
+    'theme_preference', 'owner_display_name', 'enabled_modules', 'updated_at',
+  ],
+  'core.idempotency_keys': [
+    'id', 'workspace_id', 'key', 'operation', 'entity_table', 'entity_id',
+    'response_status', 'created_by', 'created_at',
+  ],
+  'academics.courses': [
+    'id', 'workspace_id', 'code', 'title', 'term', 'credits', 'instructor',
+    'target_grade', 'current_score', 'status', 'created_by', 'created_at',
+    'updated_at', 'deleted_at',
+  ],
+  'academics.assessments': [
+    'id', 'workspace_id', 'course_id', 'title', 'kind', 'due_date',
+    'weight_percent', 'score', 'status', 'notes', 'created_by', 'created_at',
+    'updated_at', 'deleted_at',
+  ],
+  'finance.accounts': [
+    'id', 'workspace_id', 'name', 'account_type', 'currency',
+    'opening_balance_minor', 'institution', 'is_archived', 'created_by',
+    'created_at', 'updated_at',
+  ],
+  'finance.transactions': [
+    'id', 'workspace_id', 'account_id', 'tx_type', 'category', 'description',
+    'amount_minor', 'currency', 'occurred_on', 'notes', 'created_by',
+    'created_at', 'updated_at', 'deleted_at',
+  ],
+  'finance.budgets': [
+    'id', 'workspace_id', 'category', 'period_month', 'limit_minor',
+    'currency', 'created_by', 'created_at', 'updated_at',
+  ],
+  'projects.items': [
+    'id', 'workspace_id', 'name', 'domain', 'status', 'priority',
+    'progress_percent', 'budget_minor', 'currency', 'target_date', 'summary',
+    'created_by', 'created_at', 'updated_at', 'deleted_at',
+  ],
+  'wellness.checkins': [
+    'id', 'workspace_id', 'logged_on', 'sleep_hours', 'mood', 'energy',
+    'movement_minutes', 'hydration_liters', 'notes', 'created_by',
+    'created_at', 'updated_at',
+  ],
+  'life.career_items': [
+    'id', 'workspace_id', 'kind', 'title', 'organization', 'status',
+    'target_date', 'notes', 'created_by', 'created_at', 'updated_at',
+  ],
+  'life.relationships': [
+    'id', 'workspace_id', 'name', 'circle', 'cadence_days', 'last_contacted_on',
+    'contact_hint', 'notes', 'created_by', 'created_at', 'updated_at',
+  ],
+  'life.experiences': [
+    'id', 'workspace_id', 'title', 'category', 'occurred_on', 'location',
+    'rating', 'notes', 'created_by', 'created_at', 'updated_at',
+  ],
+  'knowledge.notes': [
+    'id', 'workspace_id', 'title', 'kind', 'tags', 'source_url', 'content',
+    'created_by', 'created_at', 'updated_at', 'deleted_at',
+  ],
+  'automation.rules': [
+    'id', 'workspace_id', 'name', 'trigger_event', 'action_summary',
+    'is_enabled', 'last_run_at', 'created_by', 'created_at', 'updated_at',
+  ],
+  'intelligence.execution_logs': [
+    'id', 'workspace_id', 'user_id', 'agent_role', 'provider', 'model',
+    'prompt_summary', 'tool_calls', 'status', 'error_message', 'created_at',
+  ],
+};
+
 const asString = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
-const asNullableString = (v: unknown): string | null => (typeof v === 'string' && v.length > 0 ? v : null);
+const asNullableString = (v: unknown): string | null =>
+  typeof v === 'string' && v.length > 0 ? v : null;
 const asNumber = (v: unknown, fallback = 0): number => {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
@@ -70,66 +169,124 @@ const asNullableNumber = (v: unknown): number | null => {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
+const asRecord = (v: unknown): Record<string, unknown> =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+
+function dateToTimestamptz(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T23:59:59.000Z`;
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+function timestamptzToDate(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : null;
+}
+
+function clampPercent(value: number): number {
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
 
 export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<string, unknown>>> = {
+  // ── Verified live tables (0001 / 0002) ─────────────────────────────────────
   tasks: {
     schema: 'public',
     table: 'tasks',
     primaryKey: 'id',
-    hasDeletedAt: true,
-    hasCreatedBy: true,
+    actorColumn: 'created_by',
+    hasDeletedAt: false,
     hasUpdatedAt: true,
-    toRemote: (l, ws, uid) => ({
-      id: l.id,
-      workspace_id: ws,
-      title: l.title,
-      category: l.category ?? 'Personal',
-      priority: l.priority ?? 'medium',
-      status: l.status ?? 'todo',
-      due_date: l.dueDate ?? null,
-      is_daily_priority: Boolean(l.isDailyPriority),
-      notes: l.notes ?? '',
-      created_by: uid,
-      updated_at: l.updatedAt,
-    }),
-    fromRemote: (r) => ({
-      id: asString(r.id),
-      workspaceId: asString(r.workspace_id),
-      title: asString(r.title),
-      category: asString(r.category, 'Personal'),
-      priority: (asString(r.priority, 'medium') as Priority),
-      status: (asString(r.status, 'todo') as Task['status']),
-      dueDate: asNullableString(r.due_date),
-      isDailyPriority: Boolean(r.is_daily_priority),
-      notes: asString(r.notes),
-      createdAt: asString(r.created_at),
-      updatedAt: asString(r.updated_at),
-    }),
+    isAppendOnly: false,
+    toRemote: (l, ws, uid) => {
+      const existingMeta = asRecord(l.metadata);
+      const status = asString(l.status, 'todo');
+      const row: Record<string, unknown> = {
+        id: l.id,
+        workspace_id: ws,
+        title: l.title,
+        description: asString(l.notes),
+        status,
+        priority: asString(l.priority, 'medium'),
+        due_at: dateToTimestamptz(l.dueDate),
+        completed_at:
+          status === 'done'
+            ? asNullableString(l.completedAt) ?? asNullableString(l.updatedAt) ?? new Date().toISOString()
+            : null,
+        created_by: uid,
+        source: asNullableString(l.source) ?? 'app',
+        metadata: {
+          ...existingMeta,
+          category: asString(l.category, 'Personal'),
+          isDailyPriority: Boolean(l.isDailyPriority),
+        },
+        updated_at: l.updatedAt,
+      };
+      if (l.assignedTo !== undefined) {
+        row.assigned_to = asNullableString(l.assignedTo);
+      }
+      return row;
+    },
+    fromRemote: (r) => {
+      const meta = asRecord(r.metadata);
+      return {
+        id: asString(r.id),
+        workspaceId: asString(r.workspace_id),
+        title: asString(r.title),
+        category: asString(meta.category, 'Personal'),
+        priority: asString(r.priority, 'medium') as Priority,
+        status: asString(r.status, 'todo') as Task['status'],
+        dueDate: timestamptzToDate(r.due_at),
+        isDailyPriority: Boolean(meta.isDailyPriority),
+        notes: asString(r.description),
+        completedAt: asNullableString(r.completed_at),
+        assignedTo: asNullableString(r.assigned_to),
+        source: asNullableString(r.source),
+        metadata: meta,
+        createdAt: asString(r.created_at),
+        updatedAt: asString(r.updated_at),
+      };
+    },
   },
   dailyPlans: {
     schema: 'public',
     table: 'daily_plans',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: false,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
-    toRemote: (l, ws, uid) => ({
-      id: l.id,
-      workspace_id: ws,
-      plan_date: l.planDate,
-      focus_theme: l.focusTheme ?? '',
-      top_priorities: Array.isArray(l.topPriorities) ? l.topPriorities : [],
-      reflection: l.reflection ?? '',
-      created_by: uid,
-      updated_at: l.updatedAt,
-    }),
+    isAppendOnly: false,
+    toRemote: (l, ws, uid) => {
+      const row: Record<string, unknown> = {
+        id: l.id,
+        workspace_id: ws,
+        plan_date: l.planDate,
+        theme: asString(l.focusTheme),
+        priorities: Array.isArray(l.topPriorities) ? l.topPriorities : [],
+        reflection: asString(l.reflection),
+        created_by: uid,
+        updated_at: l.updatedAt,
+      };
+      if (l.schedule !== undefined) row.schedule = l.schedule;
+      if (l.energyLevel !== undefined) row.energy_level = asNullableNumber(l.energyLevel);
+      return row;
+    },
     fromRemote: (r) => ({
       id: asString(r.id),
       workspaceId: asString(r.workspace_id),
       planDate: asString(r.plan_date),
-      focusTheme: asString(r.focus_theme),
-      topPriorities: Array.isArray(r.top_priorities) ? (r.top_priorities as string[]) : [],
+      focusTheme: asString(r.theme),
+      topPriorities: Array.isArray(r.priorities) ? (r.priorities as string[]) : [],
       reflection: asString(r.reflection),
+      schedule: r.schedule,
+      energyLevel: asNullableNumber(r.energy_level),
       createdAt: asString(r.created_at),
       updatedAt: asString(r.updated_at),
     }),
@@ -138,94 +295,161 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'public',
     table: 'goals',
     primaryKey: 'id',
-    hasDeletedAt: true,
-    hasCreatedBy: true,
+    actorColumn: 'created_by',
+    hasDeletedAt: false,
     hasUpdatedAt: true,
-    toRemote: (l, ws, uid) => ({
-      id: l.id,
-      workspace_id: ws,
-      title: l.title,
-      category: l.category ?? 'Personal',
-      status: l.status ?? 'active',
-      progress_percent: asNumber(l.progressPercent, 0),
-      target_date: l.targetDate ?? null,
-      description: l.description ?? '',
-      created_by: uid,
-      updated_at: l.updatedAt,
-    }),
-    fromRemote: (r) => ({
-      id: asString(r.id),
-      workspaceId: asString(r.workspace_id),
-      title: asString(r.title),
-      category: asString(r.category, 'Personal'),
-      status: asString(r.status, 'active') as Goal['status'],
-      progressPercent: asNumber(r.progress_percent, 0),
-      targetDate: asNullableString(r.target_date),
-      description: asString(r.description),
-      createdAt: asString(r.created_at),
-      updatedAt: asString(r.updated_at),
-    }),
+    isAppendOnly: false,
+    toRemote: (l, ws, uid) => {
+      const existingMeta = asRecord(l.metadata);
+      const pct = clampPercent(asNumber(l.progressPercent, 0));
+      const existingTarget = asNullableNumber(l.targetValue);
+      const targetValue = existingTarget !== null && existingTarget > 0 ? existingTarget : 100;
+      const unit = asNullableString(l.unit) ?? 'percent';
+      const currentValue =
+        targetValue === 100 && unit === 'percent'
+          ? pct
+          : Number(((pct / 100) * targetValue).toFixed(2));
+
+      const row: Record<string, unknown> = {
+        id: l.id,
+        workspace_id: ws,
+        title: l.title,
+        description: asString(l.description),
+        status: asString(l.status, 'active'),
+        category: asString(l.category, 'Personal'),
+        target_value: targetValue,
+        current_value: currentValue,
+        unit,
+        target_date: asNullableString(l.targetDate),
+        created_by: uid,
+        metadata: {
+          ...existingMeta,
+          progressPercent: pct,
+        },
+        updated_at: l.updatedAt,
+      };
+      if (l.startDate !== undefined) row.start_date = asNullableString(l.startDate);
+      return row;
+    },
+    fromRemote: (r) => {
+      const meta = asRecord(r.metadata);
+      const targetValue = asNullableNumber(r.target_value);
+      const currentValue = asNullableNumber(r.current_value);
+      let progressPercent = 0;
+      if (targetValue !== null && targetValue > 0 && currentValue !== null) {
+        progressPercent = clampPercent((currentValue / targetValue) * 100);
+      } else if (Number.isFinite(Number(meta.progressPercent))) {
+        progressPercent = clampPercent(Number(meta.progressPercent));
+      }
+      return {
+        id: asString(r.id),
+        workspaceId: asString(r.workspace_id),
+        title: asString(r.title),
+        category: asString(r.category, 'Personal'),
+        status: asString(r.status, 'active') as Goal['status'],
+        progressPercent,
+        targetDate: asNullableString(r.target_date),
+        description: asString(r.description),
+        targetValue,
+        currentValue,
+        unit: asNullableString(r.unit),
+        startDate: asNullableString(r.start_date),
+        metadata: meta,
+        createdAt: asString(r.created_at),
+        updatedAt: asString(r.updated_at),
+      };
+    },
   },
   habits: {
     schema: 'public',
     table: 'habits',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: false,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
-    toRemote: (l, ws, uid) => ({
-      id: l.id,
-      workspace_id: ws,
-      name: l.name,
-      category: l.category ?? 'Focus',
-      cadence: l.cadence ?? 'daily',
-      target_per_week: asNumber(l.targetPerWeek, 5),
-      is_active: l.isActive !== false,
-      created_by: uid,
-      updated_at: l.updatedAt,
-    }),
-    fromRemote: (r) => ({
-      id: asString(r.id),
-      workspaceId: asString(r.workspace_id),
-      name: asString(r.name),
-      category: asString(r.category, 'Focus'),
-      cadence: (asString(r.cadence, 'daily') as Habit['cadence']),
-      targetPerWeek: asNumber(r.target_per_week, 5),
-      isActive: r.is_active !== false,
-      createdAt: asString(r.created_at),
-      updatedAt: asString(r.updated_at),
-    }),
+    isAppendOnly: false,
+    toRemote: (l, ws, uid) => {
+      const existingMeta = asRecord(l.metadata);
+      const row: Record<string, unknown> = {
+        id: l.id,
+        workspace_id: ws,
+        name: l.name,
+        cadence: asString(l.cadence, 'daily'),
+        target_per_period: Math.max(1, Math.round(asNumber(l.targetPerWeek, 5))),
+        is_active: l.isActive !== false,
+        created_by: uid,
+        metadata: {
+          ...existingMeta,
+          category: asString(l.category, 'Focus'),
+        },
+        updated_at: l.updatedAt,
+      };
+      if (l.description !== undefined) row.description = asString(l.description);
+      if (l.startDate !== undefined) row.start_date = asNullableString(l.startDate);
+      if (l.endDate !== undefined) row.end_date = asNullableString(l.endDate);
+      return row;
+    },
+    fromRemote: (r) => {
+      const meta = asRecord(r.metadata);
+      return {
+        id: asString(r.id),
+        workspaceId: asString(r.workspace_id),
+        name: asString(r.name),
+        category: asString(meta.category, 'Focus'),
+        cadence: asString(r.cadence, 'daily') as Habit['cadence'],
+        targetPerWeek: Math.max(1, Math.round(asNumber(r.target_per_period, 5))),
+        isActive: r.is_active !== false,
+        description: asString(r.description),
+        startDate: asNullableString(r.start_date),
+        endDate: asNullableString(r.end_date),
+        metadata: meta,
+        createdAt: asString(r.created_at),
+        updatedAt: asString(r.updated_at),
+      };
+    },
   },
   habitEntries: {
     schema: 'public',
     table: 'habit_entries',
     primaryKey: 'id',
+    actorColumn: 'recorded_by',
     hasDeletedAt: false,
-    hasCreatedBy: true,
     hasUpdatedAt: false,
-    toRemote: (l, ws, uid) => ({
-      id: l.id,
-      workspace_id: ws,
-      habit_id: l.habitId,
-      completed_on: l.completedOn,
-      created_by: uid,
-    }),
+    isAppendOnly: false,
+    toRemote: (l, ws, uid) => {
+      const row: Record<string, unknown> = {
+        id: l.id,
+        workspace_id: ws,
+        habit_id: l.habitId,
+        entry_date: l.completedOn,
+        completed_count: Math.max(1, Math.round(asNumber(l.completedCount, 1))),
+        recorded_by: asNullableString(l.recordedBy) ?? uid,
+      };
+      if (l.note !== undefined) row.note = asString(l.note);
+      return row;
+    },
     fromRemote: (r) => ({
       id: asString(r.id),
       workspaceId: asString(r.workspace_id),
       habitId: asString(r.habit_id),
-      completedOn: asString(r.completed_on),
+      completedOn: asString(r.entry_date),
+      completedCount: Math.max(1, Math.round(asNumber(r.completed_count, 1))),
+      note: asString(r.note),
+      recordedBy: asNullableString(r.recorded_by),
       createdAt: asString(r.created_at),
-      updatedAt: asString(r.updated_at || r.created_at),
+      updatedAt: asString(r.created_at),
     }),
   },
+
+  // ── Migration 0003–0005 domain tables ──────────────────────────────────────
   courses: {
     schema: 'academics',
     table: 'courses',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: true,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -259,9 +483,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'academics',
     table: 'assessments',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: true,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -295,9 +520,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'finance',
     table: 'accounts',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: false,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -325,9 +551,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'finance',
     table: 'transactions',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: true,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -361,9 +588,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'finance',
     table: 'budgets',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: false,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -389,9 +617,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'projects',
     table: 'items',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: true,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -399,7 +628,7 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
       domain: l.domain ?? 'personal',
       status: l.status ?? 'planning',
       priority: l.priority ?? 'medium',
-      progress_percent: Math.round(asNumber(l.progressPercent, 0)),
+      progress_percent: clampPercent(asNumber(l.progressPercent, 0)),
       budget_minor: Math.round(asNumber(l.budgetMinor, 0)),
       currency: l.currency ?? 'USD',
       target_date: l.targetDate ?? null,
@@ -414,7 +643,7 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
       domain: asString(r.domain, 'personal') as ProjectItem['domain'],
       status: asString(r.status, 'planning') as ProjectItem['status'],
       priority: asString(r.priority, 'medium') as Priority,
-      progressPercent: Math.round(asNumber(r.progress_percent, 0)),
+      progressPercent: clampPercent(asNumber(r.progress_percent, 0)),
       budgetMinor: Math.round(asNumber(r.budget_minor, 0)),
       currency: asString(r.currency, 'USD') as CurrencyCode,
       targetDate: asNullableString(r.target_date),
@@ -427,9 +656,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'wellness',
     table: 'checkins',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: false,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -461,9 +691,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'life',
     table: 'career_items',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: false,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -493,9 +724,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'life',
     table: 'relationships',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: false,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -525,9 +757,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'knowledge',
     table: 'notes',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: true,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -555,9 +788,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'life',
     table: 'experiences',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: false,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -587,9 +821,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'automation',
     table: 'rules',
     primaryKey: 'id',
+    actorColumn: 'created_by',
     hasDeletedAt: false,
-    hasCreatedBy: true,
     hasUpdatedAt: true,
+    isAppendOnly: false,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -617,9 +852,10 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     schema: 'intelligence',
     table: 'execution_logs',
     primaryKey: 'id',
+    actorColumn: 'user_id',
     hasDeletedAt: false,
-    hasCreatedBy: false,
     hasUpdatedAt: false,
+    isAppendOnly: true,
     toRemote: (l, ws, uid) => ({
       id: l.id,
       workspace_id: ws,
@@ -780,15 +1016,26 @@ export async function pushSyncQueue(params: {
       continue;
     }
 
-    // 2. Execute delete or upsert with optimistic conflict detection
+    // 2. Execute delete or insert/upsert with optimistic conflict detection
     if (item.operation === 'delete') {
+      if (mapping.isAppendOnly) {
+        failedCount += 1;
+        const msg = `${mapping.schema}.${mapping.table} is append-only; deletes are not permitted.`;
+        errors.push(msg);
+        nextQueue.push({ ...item, status: 'failed', lastError: msg, attempts: item.attempts + 1 });
+        continue;
+      }
+
       const target = getTable(client, mapping.schema, mapping.table);
       const { error } = mapping.hasDeletedAt
         ? await target
             .update({ deleted_at: new Date(nowMs).toISOString() })
-            .eq('id', item.entityId)
+            .eq(mapping.primaryKey, item.entityId)
             .eq('workspace_id', workspaceId)
-        : await target.delete().eq('id', item.entityId).eq('workspace_id', workspaceId);
+        : await target
+            .delete()
+            .eq(mapping.primaryKey, item.entityId)
+            .eq('workspace_id', workspaceId);
 
       if (error) {
         failedCount += 1;
@@ -802,16 +1049,38 @@ export async function pushSyncQueue(params: {
         });
         continue;
       }
+    } else if (mapping.isAppendOnly) {
+      // Append-only tables (e.g. intelligence.execution_logs) have SELECT + INSERT grants only
+      const remotePayload = mapping.toRemote(
+        item.payload as Record<string, unknown>,
+        workspaceId,
+        userId
+      );
+      const { error } = await getTable(client, mapping.schema, mapping.table).insert(remotePayload);
+      if (error && error.code !== '23505') {
+        failedCount += 1;
+        const attempts = item.attempts + 1;
+        errors.push(`${mapping.schema}.${mapping.table} insert: ${error.message}`);
+        nextQueue.push({
+          ...item,
+          attempts,
+          status: attempts >= MAX_SYNC_ATTEMPTS ? 'failed' : 'retrying',
+          lastError: `${error.message} (next retry in ${Math.round(getRetryDelayMs(attempts) / 1000)}s)`,
+        });
+        continue;
+      }
     } else {
       // Optimistic conflict check against remote updated_at
+      let remoteExists = false;
       if (mapping.hasUpdatedAt) {
         const existingRes = await getTable(client, mapping.schema, mapping.table)
           .select('*')
-          .eq('id', item.entityId)
+          .eq(mapping.primaryKey, item.entityId)
           .eq('workspace_id', workspaceId)
           .limit(1);
 
         if (!existingRes.error && Array.isArray(existingRes.data) && existingRes.data.length > 0) {
+          remoteExists = true;
           const remoteRow = existingRes.data[0] as Record<string, unknown>;
           const localRec = item.payload as Record<string, unknown>;
           const conflict = detectConflict(
@@ -838,19 +1107,29 @@ export async function pushSyncQueue(params: {
         workspaceId,
         userId
       );
-      const { error } = await getTable(client, mapping.schema, mapping.table).upsert(remotePayload, {
-        onConflict: mapping.primaryKey,
-      });
+      // Preserve original creator/recorder on updates so collaborators never overwrite created_by
+      if (remoteExists && mapping.actorColumn && mapping.actorColumn in remotePayload) {
+        delete remotePayload[mapping.actorColumn];
+      }
 
-      if (error) {
+      const writeRes = remoteExists
+        ? await getTable(client, mapping.schema, mapping.table)
+            .update(remotePayload)
+            .eq(mapping.primaryKey, item.entityId)
+            .eq('workspace_id', workspaceId)
+        : await getTable(client, mapping.schema, mapping.table).upsert(remotePayload, {
+            onConflict: mapping.primaryKey,
+          });
+
+      if (writeRes.error) {
         failedCount += 1;
         const attempts = item.attempts + 1;
-        errors.push(`${mapping.schema}.${mapping.table} upsert: ${error.message}`);
+        errors.push(`${mapping.schema}.${mapping.table} upsert: ${writeRes.error.message}`);
         nextQueue.push({
           ...item,
           attempts,
           status: attempts >= MAX_SYNC_ATTEMPTS ? 'failed' : 'retrying',
-          lastError: `${error.message} (next retry in ${Math.round(getRetryDelayMs(attempts) / 1000)}s)`,
+          lastError: `${writeRes.error.message} (next retry in ${Math.round(getRetryDelayMs(attempts) / 1000)}s)`,
         });
         continue;
       }
@@ -916,7 +1195,9 @@ export async function pullAuthenticatedWorkspace(params: {
     errors.push(`core.workspace_settings: ${settingsRes.error.message}`);
   } else {
     loadedTables.push('core.workspace_settings');
-    const row = Array.isArray(settingsRes.data) ? (settingsRes.data[0] as Record<string, unknown> | undefined) : undefined;
+    const row = Array.isArray(settingsRes.data)
+      ? (settingsRes.data[0] as Record<string, unknown> | undefined)
+      : undefined;
     if (row) {
       next.settings = {
         ...next.settings,
@@ -940,6 +1221,7 @@ export async function pullAuthenticatedWorkspace(params: {
       .select('*')
       .eq('workspace_id', workspaceId);
 
+    // Only filter deleted_at on tables verified to carry a deleted_at column
     if (mapping.hasDeletedAt) {
       query = query.is('deleted_at', null);
     }
@@ -972,7 +1254,12 @@ export async function pullAuthenticatedWorkspace(params: {
       const pendingUpsert = pendingUpserts.get(id);
       if (pendingUpsert) {
         const localRec = pendingUpsert.payload as Record<string, unknown>;
-        const conflict = detectConflict(key, id, { ...localRec, updatedAt: pendingUpsert.localUpdatedAt }, remote);
+        const conflict = detectConflict(
+          key,
+          id,
+          { ...localRec, updatedAt: pendingUpsert.localUpdatedAt },
+          remote
+        );
         if (conflict) {
           conflicts.push(conflict);
           mergedMap.set(id, localRec);
