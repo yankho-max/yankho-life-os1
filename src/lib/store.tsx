@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import type { User } from '@supabase/supabase-js';
+import type { Session, User } from '@supabase/supabase-js';
 import {
   clearWorkspaceIDB,
   createEmptyWorkspaceData,
@@ -9,9 +9,16 @@ import {
 } from './idb.ts';
 import { buildSampleWorkspace } from './sampleData.ts';
 import { getSupabaseClient, getSupabaseConfig } from './supabase.ts';
+import {
+  pullAuthenticatedWorkspace,
+  pushSyncQueue,
+  resolveUserWorkspace,
+  type SyncCollectionKey,
+} from './supabaseSync.ts';
 import { createQueueItem, enqueueDeduplicated } from './sync.ts';
 import type {
   AIExecutionLog,
+  Assessment,
   AuditEvent,
   AutomationRule,
   Budget,
@@ -28,32 +35,14 @@ import type {
   ModuleSlug,
   ProjectItem,
   RelationshipContact,
+  SyncConflict,
   Task,
   WellnessCheckin,
   WorkspaceData,
   WorkspaceSettings,
-  Assessment,
 } from '../types/os.ts';
 
-type CollectionKey =
-  | 'tasks'
-  | 'dailyPlans'
-  | 'goals'
-  | 'habits'
-  | 'habitEntries'
-  | 'courses'
-  | 'assessments'
-  | 'accounts'
-  | 'transactions'
-  | 'budgets'
-  | 'projects'
-  | 'wellnessCheckins'
-  | 'careerItems'
-  | 'relationships'
-  | 'knowledgeNotes'
-  | 'experiences'
-  | 'automationRules'
-  | 'aiLogs';
+type CollectionKey = SyncCollectionKey;
 
 export interface ServerCapabilities {
   gemini: boolean;
@@ -63,13 +52,24 @@ export interface ServerCapabilities {
   hasAnonKey: boolean;
 }
 
+export interface SyncStatusReport {
+  isSyncing: boolean;
+  lastSyncedAt: string | null;
+  lastErrors: string[];
+  loadedTablesCount: number;
+  workspaceRole: string | null;
+  authError: string | null;
+}
+
 interface OSContextValue {
   data: WorkspaceData;
   isLoaded: boolean;
   user: User | null;
+  session: Session | null;
   authMode: 'supabase' | 'local';
   supabaseConfigured: boolean;
-  syncStatus: 'local' | 'synced' | 'pending' | 'offline';
+  syncStatus: 'local' | 'synced' | 'pending' | 'syncing' | 'error' | 'offline';
+  syncReport: SyncStatusReport;
   capabilities: ServerCapabilities;
   upsertItem: <K extends CollectionKey>(
     collection: K,
@@ -85,6 +85,8 @@ interface OSContextValue {
   importWorkspaceJSON: (json: string) => { ok: boolean; error?: string };
   resolveConflict: (conflictId: string, choice: 'local' | 'remote') => void;
   retrySyncQueue: () => Promise<void>;
+  pullCloudWorkspace: () => Promise<void>;
+  getAccessToken: () => string | null;
   signInWithSupabase: (email: string, password: string) => Promise<{ error: string | null }>;
   signUpWithSupabase: (email: string, password: string) => Promise<{ error: string | null }>;
   signOut: () => Promise<void>;
@@ -96,8 +98,17 @@ const OSContext = createContext<OSContextValue | null>(null);
 export function OSProvider({ children }: { children: React.ReactNode }) {
   const [data, setData] = useState<WorkspaceData>(() => createEmptyWorkspaceData());
   const [isLoaded, setIsLoaded] = useState(false);
+  const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  const [syncReport, setSyncReport] = useState<SyncStatusReport>({
+    isSyncing: false,
+    lastSyncedAt: null,
+    lastErrors: [],
+    loadedTablesCount: 0,
+    workspaceRole: null,
+    authError: null,
+  });
   const [capabilities, setCapabilities] = useState<ServerCapabilities>({
     gemini: false,
     openai: false,
@@ -109,6 +120,33 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
   const supabaseConfig = getSupabaseConfig();
   const dataRef = useRef(data);
   dataRef.current = data;
+  const userRef = useRef<User | null>(user);
+  userRef.current = user;
+  const syncingRef = useRef(false);
+
+  const appendAudit = useCallback(
+    (
+      events: AuditEvent[],
+      action: AuditEvent['action'],
+      entityTable: string,
+      entityId: string,
+      summary: string,
+      settings: WorkspaceSettings
+    ): AuditEvent[] => {
+      const event: AuditEvent = {
+        id: crypto.randomUUID(),
+        workspaceId: settings.workspaceId,
+        actor: userRef.current?.email ?? settings.ownerDisplayName,
+        action,
+        entityTable,
+        entityId,
+        summary,
+        createdAt: new Date().toISOString(),
+      };
+      return [event, ...events].slice(0, 200);
+    },
+    []
+  );
 
   const refreshCapabilities = useCallback(async () => {
     try {
@@ -142,7 +180,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Load persisted IndexedDB state on boot
+  // Load persisted IndexedDB state on boot (only used as offline cache / local-only mode)
   useEffect(() => {
     let active = true;
     (async () => {
@@ -179,41 +217,157 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
     }
   }, [data.settings.theme]);
 
-  // Subscribe to real Supabase Auth state when configured
+  // Full bidirectional cloud pull for an authenticated user (never silently uses sample data)
+  const syncAuthenticatedUserWorkspace = useCallback(
+    async (activeUser: User) => {
+      const client = getSupabaseClient();
+      if (!client || syncingRef.current) return;
+      syncingRef.current = true;
+      setSyncReport((prev) => ({ ...prev, isSyncing: true, authError: null }));
+
+      try {
+        const { membership, error: memberError } = await resolveUserWorkspace(client, activeUser.id);
+        if (memberError || !membership) {
+          setSyncReport((prev) => ({
+            ...prev,
+            isSyncing: false,
+            workspaceRole: null,
+            authError: memberError ?? 'No workspace membership found.',
+            lastErrors: memberError ? [memberError] : [],
+          }));
+          return;
+        }
+
+        // Only carry over pending queue items belonging to this authenticated workspace
+        const current = dataRef.current;
+        const belongsToSameWorkspace = current.settings.workspaceId === membership.workspaceId;
+        const pendingForWorkspace = belongsToSameWorkspace
+          ? current.syncQueue.filter((q) => q.status !== 'synced')
+          : [];
+
+        // Push queued local mutations first so cloud stays up-to-date
+        let queueAfterPush = pendingForWorkspace;
+        const errors: string[] = [];
+        const newConflicts: SyncConflict[] = [];
+
+        if (pendingForWorkspace.length > 0 && navigator.onLine) {
+          const pushResult = await pushSyncQueue({
+            client,
+            workspaceId: membership.workspaceId,
+            userId: activeUser.id,
+            queue: pendingForWorkspace,
+          });
+          queueAfterPush = pushResult.nextQueue;
+          newConflicts.push(...pushResult.newConflicts);
+          errors.push(...pushResult.errors);
+        }
+
+        // Pull authoritative workspace state from Supabase
+        const baseForPull = belongsToSameWorkspace
+          ? current
+          : createEmptyWorkspaceData(activeUser.email?.split('@')[0] ?? 'Owner');
+
+        const pullResult = await pullAuthenticatedWorkspace({
+          client,
+          workspaceId: membership.workspaceId,
+          localData: baseForPull,
+          pendingQueue: queueAfterPush,
+        });
+        errors.push(...pullResult.errors);
+        newConflicts.push(...pullResult.conflicts);
+
+        const nowISO = new Date().toISOString();
+        setData((prev) => {
+          const existingConflictIds = new Set(prev.conflicts.map((c) => `${c.table}:${c.entityId}`));
+          const mergedConflicts = [
+            ...(belongsToSameWorkspace ? prev.conflicts : []),
+            ...newConflicts.filter((c) => !existingConflictIds.has(`${c.table}:${c.entityId}`)),
+          ];
+          return {
+            ...pullResult.merged,
+            syncQueue: queueAfterPush,
+            conflicts: mergedConflicts,
+            auditEvents: appendAudit(
+              belongsToSameWorkspace ? prev.auditEvents : [],
+              'sync',
+              'supabase',
+              membership.workspaceId,
+              `Synced workspace from Supabase (${pullResult.loadedTables.length} table(s) loaded${errors.length > 0 ? `, ${errors.length} error(s)` : ''}).`,
+              pullResult.merged.settings
+            ),
+          };
+        });
+
+        setSyncReport({
+          isSyncing: false,
+          lastSyncedAt: errors.length === 0 ? nowISO : null,
+          lastErrors: errors,
+          loadedTablesCount: pullResult.loadedTables.length,
+          workspaceRole: membership.role,
+          authError: null,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unexpected sync error.';
+        setSyncReport((prev) => ({
+          ...prev,
+          isSyncing: false,
+          lastErrors: [msg],
+        }));
+      } finally {
+        syncingRef.current = false;
+      }
+    },
+    [appendAudit]
+  );
+
+  // Subscribe to real Supabase Auth state and load authenticated workspace immediately on sign-in
   useEffect(() => {
     const client = getSupabaseClient();
     if (!client) return;
+
     client.auth.getSession().then(({ data: sessionData }) => {
-      setUser(sessionData.session?.user ?? null);
+      const activeSession = sessionData.session ?? null;
+      setSession(activeSession);
+      setUser(activeSession?.user ?? null);
+      if (activeSession?.user && navigator.onLine) {
+        void syncAuthenticatedUserWorkspace(activeSession.user);
+      }
     });
-    const { data: sub } = client.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ?? null);
+
+    const { data: sub } = client.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession ?? null);
+      setUser(nextSession?.user ?? null);
+      if (nextSession?.user && navigator.onLine) {
+        void syncAuthenticatedUserWorkspace(nextSession.user);
+      }
     });
+
     return () => {
       sub.subscription.unsubscribe();
     };
-  }, []);
+  }, [syncAuthenticatedUserWorkspace]);
 
-  const appendAudit = (
-    events: AuditEvent[],
-    action: AuditEvent['action'],
-    entityTable: string,
-    entityId: string,
-    summary: string,
-    settings: WorkspaceSettings
-  ): AuditEvent[] => {
-    const event: AuditEvent = {
-      id: crypto.randomUUID(),
-      workspaceId: settings.workspaceId,
-      actor: user?.email ?? settings.ownerDisplayName,
-      action,
-      entityTable,
-      entityId,
-      summary,
-      createdAt: new Date().toISOString(),
+  // Subscribe to Supabase Realtime updates for the active authenticated workspace
+  useEffect(() => {
+    const client = getSupabaseClient();
+    if (!client || !user || !isOnline || !data.settings.workspaceId) return;
+    if (data.settings.workspaceId === DEFAULT_WORKSPACE_ID) return;
+
+    const channel = client
+      .channel(`ws-sync-${data.settings.workspaceId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', filter: `workspace_id=eq.${data.settings.workspaceId}` },
+        () => {
+          void syncAuthenticatedUserWorkspace(user);
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void client.removeChannel(channel);
     };
-    return [event, ...events].slice(0, 200);
-  };
+  }, [user, isOnline, data.settings.workspaceId, syncAuthenticatedUserWorkspace]);
 
   const upsertItem = useCallback(
     <K extends CollectionKey>(
@@ -273,7 +427,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
 
       return record;
     },
-    [user]
+    [appendAudit]
   );
 
   const deleteItem = useCallback(
@@ -304,7 +458,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
         };
       });
     },
-    [user]
+    [appendAudit]
   );
 
   const toggleHabitEntry = useCallback(
@@ -318,7 +472,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
         upsertItem('habitEntries', {
           habitId,
           completedOn: dateISO,
-        } as Omit<HabitEntry, 'workspaceId' | 'createdAt' | 'updatedAt'>);
+        } as Omit<HabitEntry, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt'>);
       }
     },
     [deleteItem, upsertItem]
@@ -329,9 +483,17 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       const now = new Date().toISOString();
       setData((current) => {
         const nextSettings = { ...current.settings, ...patch, updatedAt: now };
+        const queueItem = createQueueItem({
+          table: 'workspace_settings',
+          entityId: nextSettings.workspaceId,
+          operation: 'upsert',
+          payload: nextSettings,
+          localUpdatedAt: now,
+        });
         return {
           ...current,
           settings: nextSettings,
+          syncQueue: enqueueDeduplicated(current.syncQueue, queueItem),
           auditEvents: appendAudit(
             current.auditEvents,
             'settings',
@@ -343,7 +505,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
         };
       });
     },
-    [user]
+    [appendAudit]
   );
 
   const toggleModule = useCallback(
@@ -360,7 +522,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
 
   const logAIExecution = useCallback(
     (entry: Omit<AIExecutionLog, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt'>) => {
-      upsertItem('aiLogs', entry as Omit<AIExecutionLog, 'workspaceId' | 'createdAt' | 'updatedAt'>);
+      upsertItem('aiLogs', entry as Omit<AIExecutionLog, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt'>);
     },
     [upsertItem]
   );
@@ -408,69 +570,161 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const resolveConflict = useCallback((conflictId: string, choice: 'local' | 'remote') => {
-    setData((current) => ({
-      ...current,
-      conflicts: current.conflicts.map((c) => (c.id === conflictId ? { ...c, resolved: true } : c)),
-      auditEvents: appendAudit(
-        current.auditEvents,
-        'sync',
-        'sync_conflicts',
-        conflictId,
-        `Resolved conflict keeping ${choice} version.`,
-        current.settings
-      ),
-    }));
-  }, [user]);
+  const resolveConflict = useCallback(
+    (conflictId: string, choice: 'local' | 'remote') => {
+      const now = new Date().toISOString();
+      setData((current) => {
+        const conflict = current.conflicts.find((c) => c.id === conflictId);
+        if (!conflict) return current;
+
+        const key = conflict.table as CollectionKey;
+        const list = (current[key] as unknown as Array<{ id: string }>) ?? [];
+
+        if (choice === 'remote') {
+          const remoteRec = { ...conflict.remoteRecord, id: conflict.entityId };
+          const exists = list.some((x) => x.id === conflict.entityId);
+          const nextList = exists
+            ? list.map((x) => (x.id === conflict.entityId ? remoteRec : x))
+            : [remoteRec, ...list];
+          return {
+            ...current,
+            [key]: nextList,
+            syncQueue: current.syncQueue.filter(
+              (q) => !(q.table === conflict.table && q.entityId === conflict.entityId)
+            ),
+            conflicts: current.conflicts.map((c) => (c.id === conflictId ? { ...c, resolved: true } : c)),
+            auditEvents: appendAudit(
+              current.auditEvents,
+              'sync',
+              conflict.table,
+              conflict.entityId,
+              `Conflict resolved using cloud version for ${conflict.table}/${conflict.entityId.slice(0, 8)}.`,
+              current.settings
+            ),
+          };
+        }
+
+        // Keep local: re-enqueue authoritative upsert with fresh timestamp
+        const localRec = { ...conflict.localRecord, id: conflict.entityId, updatedAt: now };
+        const queueItem = createQueueItem({
+          table: conflict.table,
+          entityId: conflict.entityId,
+          operation: 'upsert',
+          payload: localRec,
+          localUpdatedAt: now,
+        });
+        return {
+          ...current,
+          syncQueue: enqueueDeduplicated(current.syncQueue, queueItem),
+          conflicts: current.conflicts.map((c) => (c.id === conflictId ? { ...c, resolved: true } : c)),
+          auditEvents: appendAudit(
+            current.auditEvents,
+            'sync',
+            conflict.table,
+            conflict.entityId,
+            `Conflict resolved keeping local version for ${conflict.table}/${conflict.entityId.slice(0, 8)}; queued for upload.`,
+            current.settings
+          ),
+        };
+      });
+    },
+    [appendAudit]
+  );
 
   const retrySyncQueue = useCallback(async () => {
     const client = getSupabaseClient();
-    if (!client || !user) {
-      // Mark explicitly without pretending cloud sync occurred
+    const activeUser = userRef.current;
+    if (!client || !activeUser) {
+      const reason = client
+        ? 'Sign in with Supabase Auth to synchronize queued changes.'
+        : 'Supabase anon key is not configured — changes remain saved locally in IndexedDB.';
+      setSyncReport((prev) => ({ ...prev, lastErrors: [reason] }));
       setData((current) => ({
         ...current,
         syncQueue: current.syncQueue.map((item) =>
-          item.status === 'pending' || item.status === 'failed'
-            ? {
-                ...item,
-                attempts: item.attempts + 1,
-                lastError: client
-                  ? 'Sign in with Supabase Auth to synchronize queued changes.'
-                  : 'Supabase anon key not configured — changes remain safely stored locally in IndexedDB.',
-              }
+          item.status === 'pending' || item.status === 'failed' || item.status === 'retrying'
+            ? { ...item, attempts: item.attempts + 1, lastError: reason }
             : item
         ),
       }));
       return;
     }
 
-    // Attempt real sync check against Supabase auth session
-    const { error } = await client.auth.getUser();
-    if (error) {
+    if (syncingRef.current) return;
+    syncingRef.current = true;
+    setSyncReport((prev) => ({ ...prev, isSyncing: true }));
+
+    try {
+      const { membership, error: memberError } = await resolveUserWorkspace(client, activeUser.id);
+      if (memberError || !membership) {
+        const msg = memberError ?? 'No workspace membership found in public.workspace_members.';
+        setSyncReport((prev) => ({ ...prev, isSyncing: false, lastErrors: [msg], authError: msg }));
+        return;
+      }
+
+      const pushResult = await pushSyncQueue({
+        client,
+        workspaceId: membership.workspaceId,
+        userId: activeUser.id,
+        queue: dataRef.current.syncQueue,
+      });
+
+      const nowISO = new Date().toISOString();
       setData((current) => ({
         ...current,
-        syncQueue: current.syncQueue.map((item) => ({
-          ...item,
-          status: 'failed',
-          attempts: item.attempts + 1,
-          lastError: error.message,
-        })),
+        settings: { ...current.settings, workspaceId: membership.workspaceId },
+        syncQueue: pushResult.nextQueue,
+        conflicts: [...current.conflicts, ...pushResult.newConflicts],
+        auditEvents: appendAudit(
+          current.auditEvents,
+          'sync',
+          'sync_queue',
+          membership.workspaceId,
+          `Sync pushed ${pushResult.syncedCount} item(s), ${pushResult.conflictCount} conflict(s), ${pushResult.failedCount} error(s).`,
+          current.settings
+        ),
       }));
-      return;
-    }
 
-    setData((current) => ({
-      ...current,
-      auditEvents: appendAudit(
-        current.auditEvents,
-        'sync',
-        'sync_queue',
-        current.settings.workspaceId,
-        `Verified cloud session for ${current.syncQueue.filter((q) => q.status === 'pending').length} queued operations. Apply migrations 0003–0006 to enable table writes.`,
-        current.settings
-      ),
-    }));
-  }, [user]);
+      setSyncReport({
+        isSyncing: false,
+        lastSyncedAt: pushResult.failedCount === 0 && pushResult.conflictCount === 0 ? nowISO : null,
+        lastErrors: pushResult.errors,
+        loadedTablesCount: 0,
+        workspaceRole: membership.role,
+        authError: null,
+      });
+    } finally {
+      syncingRef.current = false;
+    }
+  }, [appendAudit]);
+
+  const pullCloudWorkspace = useCallback(async () => {
+    if (!userRef.current) return;
+    await syncAuthenticatedUserWorkspace(userRef.current);
+  }, [syncAuthenticatedUserWorkspace]);
+
+  // Flush queue automatically when returning online or when new pending items arrive while authenticated
+  const prevOnlineRef = useRef(isOnline);
+  const pendingCountForFlush = data.syncQueue.filter((q) => q.status === 'pending').length;
+  useEffect(() => {
+    const reconnected = !prevOnlineRef.current && isOnline;
+    prevOnlineRef.current = isOnline;
+    if (!isOnline || !user || syncingRef.current) return;
+    if (reconnected && data.syncQueue.some((q) => q.status === 'pending' || q.status === 'retrying')) {
+      void retrySyncQueue();
+    } else if (pendingCountForFlush > 0) {
+      const timer = setTimeout(() => {
+        if (!syncingRef.current) {
+          void retrySyncQueue();
+        }
+      }, 600);
+      return () => clearTimeout(timer);
+    }
+  }, [isOnline, user, pendingCountForFlush, data.syncQueue, retrySyncQueue]);
+
+  const getAccessToken = useCallback(() => {
+    return session?.access_token ?? null;
+  }, [session]);
 
   const signInWithSupabase = useCallback(async (email: string, password: string) => {
     const client = getSupabaseClient();
@@ -495,14 +749,30 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
     if (client) {
       await client.auth.signOut();
     }
+    setSession(null);
     setUser(null);
+    setSyncReport({
+      isSyncing: false,
+      lastSyncedAt: null,
+      lastErrors: [],
+      loadedTablesCount: 0,
+      workspaceRole: null,
+      authError: null,
+    });
   }, []);
 
-  const pendingCount = data.syncQueue.filter((q) => q.status === 'pending' || q.status === 'failed').length;
+  const pendingCount = data.syncQueue.filter(
+    (q) => q.status === 'pending' || q.status === 'retrying' || q.status === 'failed'
+  ).length;
+
   const syncStatus: OSContextValue['syncStatus'] = !isOnline
     ? 'offline'
+    : syncReport.isSyncing
+    ? 'syncing'
     : !supabaseConfig.configured || !user
     ? 'local'
+    : syncReport.lastErrors.length > 0
+    ? 'error'
     : pendingCount > 0
     ? 'pending'
     : 'synced';
@@ -512,9 +782,11 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       data,
       isLoaded,
       user,
+      session,
       authMode: supabaseConfig.configured ? 'supabase' : 'local',
       supabaseConfigured: supabaseConfig.configured,
       syncStatus,
+      syncReport,
       capabilities,
       upsertItem,
       deleteItem,
@@ -527,6 +799,8 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       importWorkspaceJSON,
       resolveConflict,
       retrySyncQueue,
+      pullCloudWorkspace,
+      getAccessToken,
       signInWithSupabase,
       signUpWithSupabase,
       signOut,
@@ -536,8 +810,10 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       data,
       isLoaded,
       user,
+      session,
       supabaseConfig.configured,
       syncStatus,
+      syncReport,
       capabilities,
       upsertItem,
       deleteItem,
@@ -550,6 +826,8 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       importWorkspaceJSON,
       resolveConflict,
       retrySyncQueue,
+      pullCloudWorkspace,
+      getAccessToken,
       signInWithSupabase,
       signUpWithSupabase,
       signOut,
@@ -568,7 +846,6 @@ export function useOS() {
   return ctx;
 }
 
-// Re-export convenience collection types for modules
 export type {
   Task,
   DailyPlan,

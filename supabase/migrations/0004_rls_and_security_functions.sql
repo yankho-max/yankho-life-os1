@@ -1,19 +1,44 @@
 -- Yankho Life OS — Migration 0004: Row Level Security & Authorization Helpers
--- Security principle:
+-- Security principles:
 --   1. Never trust auth.jwt() -> user_metadata for authorization.
---   2. Authorize strictly via public.workspace_memberships using auth.uid().
+--   2. Authorize strictly via live table public.workspace_members using auth.uid().
 --   3. Lock search_path on SECURITY DEFINER helpers.
+--   4. Explicit least-privilege GRANT/REVOKE on all domain tables.
+
+do $$
+declare
+  missing_cols text;
+begin
+  if to_regclass('public.workspace_members') is null then
+    raise exception 'Migration 0004 aborted: public.workspace_members does not exist. Confirm live schema from migration 0001.';
+  end if;
+
+  select string_agg(req.col, ', ')
+  into missing_cols
+  from (values ('workspace_id'), ('user_id'), ('role')) as req(col)
+  where not exists (
+    select 1
+    from information_schema.columns c
+    where c.table_schema = 'public'
+      and c.table_name = 'workspace_members'
+      and c.column_name = req.col
+  );
+
+  if missing_cols is not null then
+    raise exception 'Migration 0004 aborted: public.workspace_members is missing expected column(s): %', missing_cols;
+  end if;
+end $$;
 
 create or replace function core.is_workspace_member(target_workspace_id uuid)
 returns boolean
 language sql
 stable
 security definer
-set search_path = public, core, pg_temp
+set search_path = public, core, pg_catalog, pg_temp
 as $$
   select exists (
     select 1
-    from public.workspace_memberships wm
+    from public.workspace_members wm
     where wm.workspace_id = target_workspace_id
       and wm.user_id = auth.uid()
   );
@@ -24,27 +49,30 @@ returns boolean
 language sql
 stable
 security definer
-set search_path = public, core, pg_temp
+set search_path = public, core, pg_catalog, pg_temp
 as $$
   select exists (
     select 1
-    from public.workspace_memberships wm
+    from public.workspace_members wm
     where wm.workspace_id = target_workspace_id
       and wm.user_id = auth.uid()
-      and wm.role = any (allowed_roles)
+      and wm.role::text = any (allowed_roles)
   );
 $$;
 
-revoke all on function core.is_workspace_member(uuid) from public;
+revoke all on function core.is_workspace_member(uuid) from public, anon;
 grant execute on function core.is_workspace_member(uuid) to authenticated;
 
-revoke all on function core.has_workspace_role(uuid, text[]) from public;
+revoke all on function core.has_workspace_role(uuid, text[]) from public, anon;
 grant execute on function core.has_workspace_role(uuid, text[]) to authenticated;
 
--- Enable RLS and attach workspace-scoped least-privilege policies
+-- Enable RLS, apply least-privilege grants, and attach workspace-scoped policies
 do $$
 declare
   tbl text;
+  has_created_by boolean;
+  schema_name text;
+  table_name text;
 begin
   foreach tbl in array array[
     'core.workspace_settings',
@@ -62,6 +90,24 @@ begin
     'knowledge.notes',
     'automation.rules'
   ] loop
+    schema_name := split_part(tbl, '.', 1);
+    table_name := split_part(tbl, '.', 2);
+
+    select exists (
+      select 1
+      from information_schema.columns c
+      where c.table_schema = schema_name
+        and c.table_name = table_name
+        and c.column_name = 'created_by'
+    ) into has_created_by;
+
+    execute format('revoke all on table %s from public, anon', tbl);
+    if tbl = 'core.idempotency_keys' then
+      execute format('grant select, insert on table %s to authenticated', tbl);
+    else
+      execute format('grant select, insert, update, delete on table %s to authenticated', tbl);
+    end if;
+
     execute format('alter table %s enable row level security', tbl);
     execute format('drop policy if exists ws_select on %s', tbl);
     execute format('drop policy if exists ws_insert on %s', tbl);
@@ -72,17 +118,28 @@ begin
       'create policy ws_select on %s for select to authenticated using (core.is_workspace_member(workspace_id))',
       tbl
     );
-    execute format(
-      'create policy ws_insert on %s for insert to authenticated with check (core.is_workspace_member(workspace_id))',
-      tbl
-    );
-    execute format(
-      'create policy ws_update on %s for update to authenticated using (core.is_workspace_member(workspace_id)) with check (core.is_workspace_member(workspace_id))',
-      tbl
-    );
-    execute format(
-      'create policy ws_delete on %s for delete to authenticated using (core.has_workspace_role(workspace_id, array[''owner'',''admin'']))',
-      tbl
-    );
+
+    if has_created_by then
+      execute format(
+        'create policy ws_insert on %s for insert to authenticated with check (core.is_workspace_member(workspace_id) and created_by = auth.uid())',
+        tbl
+      );
+    else
+      execute format(
+        'create policy ws_insert on %s for insert to authenticated with check (core.is_workspace_member(workspace_id))',
+        tbl
+      );
+    end if;
+
+    if tbl <> 'core.idempotency_keys' then
+      execute format(
+        'create policy ws_update on %s for update to authenticated using (core.is_workspace_member(workspace_id)) with check (core.is_workspace_member(workspace_id))',
+        tbl
+      );
+      execute format(
+        'create policy ws_delete on %s for delete to authenticated using (core.has_workspace_role(workspace_id, array[''owner'',''admin'']))',
+        tbl
+      );
+    end if;
   end loop;
 end $$;

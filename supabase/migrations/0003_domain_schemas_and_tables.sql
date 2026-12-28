@@ -1,7 +1,14 @@
 -- Yankho Life OS — Migration 0003: Domain Schemas & Relational Tables
 -- Target Supabase project: zkqyiqnhigzpfaozygvj (eu-west-1)
 -- Preserves 0001_life_os_core_foundation and 0002_core_indexes_and_policy_hardening.
--- Inspect live tables before running in production; all statements are idempotent.
+-- Compatibility guardrails: verify public.workspaces exists before creating FKs.
+
+do $$
+begin
+  if to_regclass('public.workspaces') is null then
+    raise exception 'Migration 0003 aborted: public.workspaces does not exist. Verify migration 0001 first.';
+  end if;
+end $$;
 
 create extension if not exists pgcrypto;
 
@@ -16,10 +23,15 @@ create schema if not exists intelligence;
 create schema if not exists automation;
 create schema if not exists audit;
 
+-- Lock down default PUBLIC privileges on newly created schemas
+revoke all on schema core, life, finance, academics, projects, wellness, knowledge, intelligence, automation, audit from public, anon;
+grant usage on schema core, life, finance, academics, projects, wellness, knowledge, intelligence, automation, audit to authenticated;
+
 -- Shared updated_at trigger helper
 create or replace function core.set_updated_at()
 returns trigger
 language plpgsql
+set search_path = pg_catalog, pg_temp
 as $$
 begin
   new.updated_at = timezone('utc', now());
@@ -27,13 +39,14 @@ begin
 end;
 $$;
 
--- CORE: module registry mirror & workspace settings
+-- CORE: workspace settings
 create table if not exists core.workspace_settings (
   workspace_id uuid primary key references public.workspaces(id) on delete cascade,
+  workspace_name text not null default 'Yankho Life OS' check (char_length(workspace_name) between 1 and 120),
   default_currency char(3) not null default 'USD' check (default_currency ~ '^[A-Z]{3}$'),
   timezone text not null default 'UTC',
   theme_preference text not null default 'dark' check (theme_preference in ('dark', 'light', 'system')),
-  owner_display_name text not null default 'Owner',
+  owner_display_name text not null default 'Owner' check (char_length(owner_display_name) between 1 and 120),
   enabled_modules text[] not null default array[
     'command-centre','goals','habits','academics','finance','projects',
     'wellness','career','relationships','knowledge','experiences','analytics','administration'
@@ -41,16 +54,20 @@ create table if not exists core.workspace_settings (
   updated_at timestamptz not null default timezone('utc', now())
 );
 
+-- Ensure workspace_name exists if an earlier copy of 0003 was already tested
+alter table core.workspace_settings
+  add column if not exists workspace_name text not null default 'Yankho Life OS';
+
 -- CORE: idempotency keys for offline sync deduplication
 create table if not exists core.idempotency_keys (
   id uuid primary key default gen_random_uuid(),
   workspace_id uuid not null references public.workspaces(id) on delete cascade,
-  key text not null,
-  operation text not null,
-  entity_table text not null,
+  key text not null check (char_length(key) between 1 and 240),
+  operation text not null check (operation in ('upsert','delete')),
+  entity_table text not null check (char_length(entity_table) between 1 and 80),
   entity_id uuid,
   response_status integer not null default 200,
-  created_by uuid not null references auth.users(id) on delete cascade,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete cascade,
   created_at timestamptz not null default timezone('utc', now()),
   unique (workspace_id, key)
 );
@@ -63,11 +80,11 @@ create table if not exists academics.courses (
   title text not null check (char_length(title) between 1 and 160),
   term text not null default 'Current Term',
   credits numeric(4,1) not null default 3.0 check (credits >= 0 and credits <= 40),
-  instructor text,
+  instructor text not null default '',
   target_grade numeric(5,2) not null default 85 check (target_grade >= 0 and target_grade <= 100),
   current_score numeric(5,2) check (current_score is null or (current_score >= 0 and current_score <= 100)),
   status text not null default 'active' check (status in ('active','completed','planned','dropped')),
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now()),
   deleted_at timestamptz
@@ -84,7 +101,7 @@ create table if not exists academics.assessments (
   score numeric(5,2) check (score is null or (score >= 0 and score <= 100)),
   status text not null default 'pending' check (status in ('pending','in_progress','submitted','graded')),
   notes text not null default '',
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now()),
   deleted_at timestamptz
@@ -100,7 +117,7 @@ create table if not exists finance.accounts (
   opening_balance_minor bigint not null default 0,
   institution text not null default '',
   is_archived boolean not null default false,
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now())
 );
@@ -116,7 +133,7 @@ create table if not exists finance.transactions (
   currency char(3) not null default 'USD' check (currency ~ '^[A-Z]{3}$'),
   occurred_on date not null default current_date,
   notes text not null default '',
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now()),
   deleted_at timestamptz
@@ -129,7 +146,7 @@ create table if not exists finance.budgets (
   period_month char(7) not null check (period_month ~ '^\d{4}-\d{2}$'),
   limit_minor bigint not null check (limit_minor >= 0),
   currency char(3) not null default 'USD' check (currency ~ '^[A-Z]{3}$'),
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now()),
   unique (workspace_id, category, period_month, currency)
@@ -148,7 +165,7 @@ create table if not exists projects.items (
   currency char(3) not null default 'USD' check (currency ~ '^[A-Z]{3}$'),
   target_date date,
   summary text not null default '',
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now()),
   deleted_at timestamptz
@@ -165,7 +182,7 @@ create table if not exists wellness.checkins (
   movement_minutes integer not null default 0 check (movement_minutes >= 0 and movement_minutes <= 1440),
   hydration_liters numeric(3,1) not null default 0 check (hydration_liters >= 0 and hydration_liters <= 20),
   notes text not null default '',
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now()),
   unique (workspace_id, logged_on, created_by)
@@ -181,7 +198,7 @@ create table if not exists life.career_items (
   status text not null default 'tracking' check (status in ('tracking','applied','interviewing','offer','completed','archived')),
   target_date date,
   notes text not null default '',
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now())
 );
@@ -190,12 +207,12 @@ create table if not exists life.relationships (
   id uuid primary key default gen_random_uuid(),
   workspace_id uuid not null references public.workspaces(id) on delete cascade,
   name text not null check (char_length(name) between 1 and 120),
-  circle text not null default 'personal' check (circle in ('family','mentor','friend','academic','professional','community')),
+  circle text not null default 'friend' check (circle in ('family','mentor','friend','academic','professional','community')),
   cadence_days integer not null default 30 check (cadence_days between 1 and 365),
   last_contacted_on date,
   contact_hint text not null default '',
   notes text not null default '',
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now())
 );
@@ -209,7 +226,7 @@ create table if not exists life.experiences (
   location text not null default '',
   rating smallint check (rating is null or (rating between 1 and 5)),
   notes text not null default '',
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now())
 );
@@ -221,9 +238,9 @@ create table if not exists knowledge.notes (
   title text not null check (char_length(title) between 1 and 200),
   kind text not null default 'note' check (kind in ('note','book','article','course','reference')),
   tags text[] not null default '{}',
-  source_url text,
+  source_url text not null default '',
   content text not null default '',
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now()),
   deleted_at timestamptz
@@ -238,12 +255,13 @@ create table if not exists automation.rules (
   action_summary text not null check (char_length(action_summary) between 1 and 240),
   is_enabled boolean not null default true,
   last_run_at timestamptz,
-  created_by uuid not null references auth.users(id) on delete restrict,
+  created_by uuid not null default auth.uid() references auth.users(id) on delete restrict,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now())
 );
 
 -- Indexes for workspace-scoped queries
+create index if not exists idx_idempotency_ws_time on core.idempotency_keys (workspace_id, created_at desc);
 create index if not exists idx_academics_courses_ws on academics.courses (workspace_id, status) where deleted_at is null;
 create index if not exists idx_academics_assessments_ws_due on academics.assessments (workspace_id, due_date) where deleted_at is null;
 create index if not exists idx_finance_tx_ws_date on finance.transactions (workspace_id, occurred_on desc) where deleted_at is null;

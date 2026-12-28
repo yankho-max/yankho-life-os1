@@ -1,3 +1,4 @@
+import { issueConfirmationToken } from './confirmations.ts';
 import { GeminiAdapter } from './adapters/gemini.ts';
 import { OpenAIAdapter } from './adapters/openai.ts';
 import { AnthropicAdapter } from './adapters/anthropic.ts';
@@ -39,7 +40,10 @@ export function getProviderAvailability() {
   };
 }
 
-export async function runOrchestratorTurn(req: ChatTurnRequest): Promise<ChatTurnResponse> {
+export async function runOrchestratorTurn(
+  req: ChatTurnRequest,
+  principal: { userId: string; workspaceId: string; role: string }
+): Promise<ChatTurnResponse> {
   const adapter = adapters.get(req.provider);
   if (!adapter) {
     throw new Error(`Unsupported AI provider: ${req.provider}`);
@@ -72,12 +76,33 @@ export async function runOrchestratorTurn(req: ChatTurnRequest): Promise<ChatTur
 
   const toolCalls = result.rawCalls.map((call) => {
     const policy = classifyToolCall(call.name);
+    if (policy.requiresConfirmation) {
+      const issued = issueConfirmationToken({
+        userId: principal.userId,
+        workspaceId: principal.workspaceId,
+        toolName: call.name,
+        arguments: call.arguments,
+        sensitivity: policy.sensitivity,
+      });
+      return {
+        id: call.id,
+        name: call.name,
+        arguments: call.arguments,
+        sensitivity: policy.sensitivity,
+        requiresConfirmation: true,
+        reason: policy.reason,
+        confirmationId: issued.confirmationId,
+        confirmationSignature: issued.signature,
+        confirmationExpiresAt: issued.expiresAt,
+        requiredRoles: issued.requiredRoles,
+      };
+    }
     return {
       id: call.id,
       name: call.name,
       arguments: call.arguments,
       sensitivity: policy.sensitivity,
-      requiresConfirmation: policy.requiresConfirmation,
+      requiresConfirmation: false,
       reason: policy.reason,
     };
   });

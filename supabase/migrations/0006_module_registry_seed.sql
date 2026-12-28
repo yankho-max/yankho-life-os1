@@ -1,6 +1,9 @@
 -- Yankho Life OS — Migration 0006: Complete 13-Module Registry Catalog
 -- Safe to re-run; upserts metadata in core.module_catalog without altering existing public.modules rows.
 
+create schema if not exists core;
+grant usage on schema core to authenticated;
+
 create table if not exists core.module_catalog (
   slug text primary key,
   name text not null,
@@ -9,6 +12,9 @@ create table if not exists core.module_catalog (
   sort_order integer not null,
   is_core boolean not null default false
 );
+
+revoke all on table core.module_catalog from public, anon, authenticated;
+grant select on table core.module_catalog to authenticated;
 
 alter table core.module_catalog enable row level security;
 

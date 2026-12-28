@@ -28,6 +28,10 @@ export interface ProposedToolCall {
   sensitivity: ToolSensitivity;
   requiresConfirmation: boolean;
   reason: string;
+  confirmationId?: string;
+  confirmationSignature?: string;
+  confirmationExpiresAt?: string;
+  requiredRoles?: string[];
 }
 
 export interface ChatTurnRequest {

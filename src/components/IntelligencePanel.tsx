@@ -26,7 +26,12 @@ interface ProposedCall {
   sensitivity: 'read' | 'write' | 'sensitive';
   requiresConfirmation: boolean;
   reason: string;
+  confirmationId?: string;
+  confirmationSignature?: string;
+  confirmationExpiresAt?: string;
+  requiredRoles?: string[];
   resolution?: 'confirmed' | 'cancelled';
+  resolutionError?: string;
 }
 
 interface ChatMessage {
@@ -40,7 +45,7 @@ interface ChatMessage {
 }
 
 export function IntelligencePanel({ onClose }: { onClose: () => void }) {
-  const { data, capabilities, upsertItem, deleteItem, logAIExecution } = useOS();
+  const { data, user, getAccessToken, capabilities, upsertItem, deleteItem, logAIExecution } = useOS();
   const [provider, setProvider] = useState<AIProvider>('gemini');
   const [agent, setAgent] = useState<AgentRole>('orchestrator');
   const [prompt, setPrompt] = useState('');
@@ -132,10 +137,24 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
     setBusy(true);
 
     try {
+      const accessToken = getAccessToken();
+      if (!accessToken || !user) {
+        const msg = 'Sign in with Supabase Auth to call /api/ai/chat. You can still run the local briefing below without cloud access.';
+        setMessages((prev) => [
+          ...prev,
+          { id: crypto.randomUUID(), role: 'assistant', text: msg, isError: true },
+        ]);
+        return;
+      }
+
       const response = await fetch('/api/ai/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
         body: JSON.stringify({
+          workspaceId: data.settings.workspaceId,
           provider,
           agent,
           prompt: trimmed,
@@ -205,9 +224,71 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
     }
   };
 
-  const executeProposedTool = (msgId: string, call: ProposedCall) => {
-    const args = call.arguments;
-    if (call.name === 'create_task') {
+  const setCallError = (msgId: string, callId: string, resolutionError: string) => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId
+          ? {
+              ...m,
+              toolCalls: m.toolCalls?.map((tc) =>
+                tc.id === callId ? { ...tc, resolutionError } : tc
+              ),
+            }
+          : m
+      )
+    );
+  };
+
+  const executeProposedTool = async (msgId: string, call: ProposedCall) => {
+    const accessToken = getAccessToken();
+    if (!accessToken || !user) {
+      setCallError(msgId, call.id, 'Sign in required to confirm and execute this action.');
+      return;
+    }
+    if (!call.confirmationId || !call.confirmationSignature) {
+      setCallError(msgId, call.id, 'Missing server confirmation token. Please re-run the prompt.');
+      return;
+    }
+
+    let approvedToolName = call.name;
+    let approvedArgs: Record<string, unknown> = call.arguments;
+
+    try {
+      const confirmRes = await fetch('/api/ai/confirm', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          workspaceId: data.settings.workspaceId,
+          confirmationId: call.confirmationId,
+          signature: call.confirmationSignature,
+          decision: 'approve',
+        }),
+      });
+      const confirmBody = (await confirmRes.json()) as {
+        toolName?: string;
+        arguments?: Record<string, unknown>;
+        error?: string;
+      };
+      if (!confirmRes.ok) {
+        setCallError(msgId, call.id, confirmBody.error ?? `Confirmation denied (${confirmRes.status}).`);
+        return;
+      }
+      if (confirmBody.toolName) approvedToolName = confirmBody.toolName;
+      if (confirmBody.arguments) approvedArgs = confirmBody.arguments;
+    } catch (err) {
+      setCallError(
+        msgId,
+        call.id,
+        err instanceof Error ? err.message : 'Network error verifying confirmation token.'
+      );
+      return;
+    }
+
+    const args = approvedArgs;
+    if (approvedToolName === 'create_task') {
       upsertItem('tasks', {
         title: String(args.title ?? 'Untitled task'),
         priority: (args.priority as Priority) || 'medium',
@@ -215,18 +296,18 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         status: 'todo',
         dueDate: typeof args.dueDate === 'string' ? args.dueDate : null,
         isDailyPriority: args.priority === 'high' || args.priority === 'critical',
-        notes: 'Created via Yankho Intelligence (confirmed)',
+        notes: 'Created via Yankho Intelligence (server-confirmed)',
       });
-    } else if (call.name === 'create_goal') {
+    } else if (approvedToolName === 'create_goal') {
       upsertItem('goals', {
         title: String(args.title ?? 'New goal'),
         category: String(args.category ?? 'Personal'),
         status: 'active',
         progressPercent: 0,
         targetDate: typeof args.targetDate === 'string' ? args.targetDate : null,
-        description: 'Created via Yankho Intelligence (confirmed)',
+        description: 'Created via Yankho Intelligence (server-confirmed)',
       });
-    } else if (call.name === 'record_transaction') {
+    } else if (approvedToolName === 'record_transaction') {
       const minor = Math.max(1, Math.round(Number(args.amountMinor ?? 0)));
       upsertItem('transactions', {
         accountId: data.accounts[0]?.id ?? null,
@@ -236,9 +317,9 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         amountMinor: minor,
         currency: (args.currency as CurrencyCode) || data.settings.defaultCurrency,
         occurredOn: typeof args.occurredOn === 'string' ? args.occurredOn : todayISO(),
-        notes: 'Confirmed from Yankho Intelligence proposal',
+        notes: 'Server-confirmed from Yankho Intelligence proposal',
       });
-    } else if (call.name === 'create_reminder_rule') {
+    } else if (approvedToolName === 'create_reminder_rule') {
       upsertItem('automationRules', {
         name: String(args.name ?? 'Reminder'),
         triggerEvent: String(args.triggerEvent ?? 'Daily'),
@@ -246,7 +327,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         isEnabled: true,
         lastRunAt: null,
       });
-    } else if (call.name === 'delete_record') {
+    } else if (approvedToolName === 'delete_record') {
       const entityType = String(args.entityType ?? '');
       const recordId = String(args.recordId ?? '');
       const map: Record<string, 'tasks' | 'goals' | 'habits' | 'transactions' | 'courses' | 'projects' | 'knowledgeNotes'> = {
@@ -260,7 +341,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
       };
       const col = map[entityType];
       if (col && recordId) {
-        deleteItem(col, recordId, `Confirmed AI deletion (${entityType})`);
+        deleteItem(col, recordId, `Server-confirmed AI deletion (${entityType})`);
       }
     }
 
@@ -270,7 +351,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
           ? {
               ...m,
               toolCalls: m.toolCalls?.map((tc) =>
-                tc.id === call.id ? { ...tc, resolution: 'confirmed' } : tc
+                tc.id === call.id ? { ...tc, resolution: 'confirmed', resolutionError: undefined } : tc
               ),
             }
           : m
@@ -278,14 +359,35 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
     );
   };
 
-  const cancelProposedTool = (msgId: string, callId: string) => {
+  const cancelProposedTool = async (msgId: string, call: ProposedCall) => {
+    const accessToken = getAccessToken();
+    if (accessToken && user && call.confirmationId && call.confirmationSignature) {
+      try {
+        await fetch('/api/ai/confirm', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            workspaceId: data.settings.workspaceId,
+            confirmationId: call.confirmationId,
+            signature: call.confirmationSignature,
+            decision: 'reject',
+          }),
+        });
+      } catch {
+        // Still cancel locally so UI never stays stuck
+      }
+    }
+
     setMessages((prev) =>
       prev.map((m) =>
         m.id === msgId
           ? {
               ...m,
               toolCalls: m.toolCalls?.map((tc) =>
-                tc.id === callId ? { ...tc, resolution: 'cancelled' } : tc
+                tc.id === call.id ? { ...tc, resolution: 'cancelled', resolutionError: undefined } : tc
               ),
             }
           : m
@@ -395,12 +497,22 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
                       <pre className="mt-2 p-2 rounded bg-slate-100 dark:bg-slate-950 text-[11px] font-mono overflow-x-auto text-slate-700 dark:text-slate-300">
                         {JSON.stringify(call.arguments, null, 2)}
                       </pre>
+                      {call.resolutionError && (
+                        <div className="mt-2 rounded bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200">
+                          {call.resolutionError}
+                        </div>
+                      )}
+                      {call.requiredRoles && call.requiredRoles.length > 0 && (
+                        <p className="mt-1.5 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                          Required role: {call.requiredRoles.join(' or ')}
+                        </p>
+                      )}
                       {call.resolution ? (
                         <div className="mt-2 flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
                           <Check className="w-3.5 h-3.5" />
                           <span>
                             {call.resolution === 'confirmed'
-                              ? 'Confirmed and saved to workspace.'
+                              ? 'Server-confirmed and saved to workspace.'
                               : 'Cancelled — no changes made.'}
                           </span>
                         </div>
@@ -408,14 +520,14 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
                         <div className="mt-2.5 flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => executeProposedTool(msg.id, call)}
+                            onClick={() => void executeProposedTool(msg.id, call)}
                             className={primaryBtnClass}
                           >
                             Confirm & Execute
                           </button>
                           <button
                             type="button"
-                            onClick={() => cancelProposedTool(msg.id, call.id)}
+                            onClick={() => void cancelProposedTool(msg.id, call)}
                             className={dangerBtnClass}
                           >
                             Cancel

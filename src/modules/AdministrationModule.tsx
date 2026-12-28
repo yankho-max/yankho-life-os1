@@ -25,6 +25,7 @@ export function AdministrationModule({
     user,
     supabaseConfigured,
     syncStatus,
+    syncReport,
     capabilities,
     updateSettings,
     toggleModule,
@@ -35,6 +36,7 @@ export function AdministrationModule({
     importWorkspaceJSON,
     resolveConflict,
     retrySyncQueue,
+    pullCloudWorkspace,
     signOut,
   } = useOS();
 
@@ -154,12 +156,43 @@ export function AdministrationModule({
               </dd>
             </div>
             <div className="py-2.5 flex justify-between gap-4">
+              <dt className="text-slate-500 dark:text-slate-400">Workspace Role</dt>
+              <dd className="font-mono text-slate-900 dark:text-slate-100">
+                {syncReport.workspaceRole ?? 'local (unauthenticated)'}
+              </dd>
+            </div>
+            <div className="py-2.5 flex justify-between gap-4">
+              <dt className="text-slate-500 dark:text-slate-400">Last Cloud Sync</dt>
+              <dd className="font-mono text-slate-900 dark:text-slate-100">
+                {syncReport.lastSyncedAt
+                  ? `${syncReport.lastSyncedAt.slice(0, 19).replace('T', ' ')} UTC`
+                  : 'Not yet verified'}
+              </dd>
+            </div>
+            <div className="py-2.5 flex justify-between gap-4">
+              <dt className="text-slate-500 dark:text-slate-400">Tables Pulled</dt>
+              <dd className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                {syncReport.loadedTablesCount}
+              </dd>
+            </div>
+            <div className="py-2.5 flex justify-between gap-4">
               <dt className="text-slate-500 dark:text-slate-400">Server AI Providers</dt>
               <dd className="font-mono text-slate-800 dark:text-slate-200">
                 Gemini: {capabilities.gemini ? 'ready' : 'not set'} · OpenAI: {capabilities.openai ? 'ready' : 'not set'} · Anthropic: {capabilities.anthropic ? 'ready' : 'not set'}
               </dd>
             </div>
           </dl>
+          {(syncReport.authError || syncReport.lastErrors.length > 0) && (
+            <div className="mt-3 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/20 p-3 text-xs text-rose-800 dark:text-rose-200 space-y-1">
+              {syncReport.authError && <p className="font-medium">Auth error: {syncReport.authError}</p>}
+              {syncReport.lastErrors.slice(0, 4).map((err, i) => (
+                <p key={i} className="font-mono text-[11px] break-words">{err}</p>
+              ))}
+              {syncReport.lastErrors.length > 4 && (
+                <p className="text-[11px]">+{syncReport.lastErrors.length - 4} more error(s)</p>
+              )}
+            </div>
+          )}
           <div className="mt-4 flex flex-wrap gap-2">
             {user ? (
               <button type="button" onClick={() => void signOut()} className={secondaryBtnClass}>
@@ -170,8 +203,22 @@ export function AdministrationModule({
                 {supabaseConfigured ? 'Sign in with Supabase' : 'View Supabase Setup'}
               </button>
             )}
-            <button type="button" onClick={() => void retrySyncQueue()} className={secondaryBtnClass}>
-              <RefreshCw className="w-3.5 h-3.5" />
+            <button
+              type="button"
+              disabled={!user || syncReport.isSyncing}
+              onClick={() => void pullCloudWorkspace()}
+              className={`${secondaryBtnClass} disabled:opacity-50`}
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Pull from Cloud</span>
+            </button>
+            <button
+              type="button"
+              disabled={syncReport.isSyncing}
+              onClick={() => void retrySyncQueue()}
+              className={`${secondaryBtnClass} disabled:opacity-50`}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncReport.isSyncing ? 'animate-spin' : ''}`} />
               <span>Retry Sync ({pendingQueue.length})</span>
             </button>
           </div>
