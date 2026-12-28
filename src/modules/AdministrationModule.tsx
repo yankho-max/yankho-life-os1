@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Moon, Plus, RefreshCw, Sun, Trash2, Upload } from 'lucide-react';
 import { SUPPORTED_CURRENCIES } from '../lib/money.ts';
-import { MODULE_REGISTRY } from '../lib/modules.ts';
+import { isLockedModule, MODULE_REGISTRY } from '../lib/modules.ts';
 import { useOS } from '../lib/store.tsx';
 import type { CurrencyCode, ModuleSlug } from '../types/os.ts';
 import { PWAInstallButton } from '../components/PWAInstallButton.tsx';
@@ -241,11 +241,7 @@ export function AdministrationModule({
         <Panel title="Module Registry" subtitle="Toggle visibility for optional modules.">
           <ul className="divide-y divide-slate-200 dark:divide-slate-800">
             {MODULE_REGISTRY.map((mod) => {
-              const locked =
-                mod.slug === 'command-centre' ||
-                mod.slug === 'administration' ||
-                mod.slug === 'james' ||
-                mod.slug === 'integrations';
+              const locked = isLockedModule(mod.slug);
               const enabled = locked || data.settings.enabledModules.includes(mod.slug);
               return (
                 <li key={mod.slug} className="py-2.5 flex items-center justify-between gap-4">

@@ -13,6 +13,7 @@ import { getIntegrationsStore, type IntegrationsStore } from '../integrations/va
 export async function buildUnifiedContext(params: {
   workspaceId: string;
   userId?: string;
+  userRole?: string;
   snapshot?: Record<string, unknown>;
   jamesRepo?: JamesRepository;
   integrationsStore?: IntegrationsStore;
@@ -140,13 +141,23 @@ export async function buildUnifiedContext(params: {
   }
 
   // 3. Connected external provider records (read-only authorized sources with read_enabled=true)
+  // Enforce workspace-role / connected_by ownership matching 0008 RLS even via service_role store.
+  const isWorkspaceAdmin = params.userRole === 'owner' || params.userRole === 'admin';
   const connections = await intStore.listConnections(params.workspaceId);
-  const readableProviders = new Set(
-    connections.filter((c) => c.status === 'connected' && c.readEnabled).map((c) => c.providerId)
-  );
+  const visibleConnections = connections.filter((c) => {
+    if (c.status !== 'connected' || !c.readEnabled) return false;
+    if (params.userRole && !isWorkspaceAdmin) {
+      return Boolean(params.userId) && c.connectedBy === params.userId;
+    }
+    return true;
+  });
+  const visibleConnectionIds = new Set(visibleConnections.map((c) => c.id));
+  const readableProviders = new Set(visibleConnections.map((c) => c.providerId));
   const externalRecords = (await intStore.listExternalRecords(params.workspaceId, {
     limit: params.maxExternalItems ?? 25,
-  })).filter((rec) => readableProviders.has(rec.providerId));
+  })).filter(
+    (rec) => readableProviders.has(rec.providerId) && visibleConnectionIds.has(rec.connectionId)
+  );
 
   for (const rec of externalRecords) {
     items.push({

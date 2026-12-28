@@ -309,6 +309,7 @@ export function createJamesRouter(params: {
       const bundle = await buildUnifiedContext({
         workspaceId: principal.workspaceId,
         userId: principal.userId,
+        userRole: principal.role,
         jamesRepo: repo(),
       });
       res.json(bundle);

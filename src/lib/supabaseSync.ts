@@ -1,4 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  MODULE_REGISTRY,
+  normalizeEnabledModules,
+  type ModuleDefinition,
+} from './modules.ts';
 import { detectConflict, getRetryDelayMs } from './sync.ts';
 import type {
   ActivityCaptureMethod,
@@ -102,7 +107,10 @@ export const TABLE_COLUMN_CONTRACTS: Record<string, readonly string[]> = {
     'id', 'workspace_id', 'habit_id', 'entry_date', 'completed_count',
     'note', 'recorded_by', 'created_at',
   ],
-  // Migration 0003–0005 tables
+  // Migration 0003–0006 tables
+  'core.module_catalog': [
+    'slug', 'name', 'description', 'category', 'sort_order', 'is_core',
+  ],
   'core.workspace_settings': [
     'workspace_id', 'workspace_name', 'default_currency', 'timezone',
     'theme_preference', 'owner_display_name', 'enabled_modules', 'updated_at',
@@ -1163,7 +1171,7 @@ export async function pushSyncQueue(params: {
           default_currency: settings.defaultCurrency,
           theme_preference: settings.theme,
           owner_display_name: settings.ownerDisplayName,
-          enabled_modules: settings.enabledModules,
+          enabled_modules: normalizeEnabledModules(settings.enabledModules),
           updated_at: item.localUpdatedAt,
         },
         { onConflict: 'workspace_id' }
@@ -1498,8 +1506,8 @@ export async function pullAuthenticatedWorkspace(params: {
         defaultCurrency: asString(row.default_currency, next.settings.defaultCurrency) as CurrencyCode,
         theme: row.theme_preference === 'light' ? 'light' : 'dark',
         enabledModules: Array.isArray(row.enabled_modules)
-          ? (row.enabled_modules as ModuleSlug[])
-          : next.settings.enabledModules,
+          ? normalizeEnabledModules(row.enabled_modules)
+          : normalizeEnabledModules(next.settings.enabledModules),
         updatedAt: asString(row.updated_at, next.settings.updatedAt),
       };
     }
@@ -1700,5 +1708,62 @@ export async function fetchActivityRevisionsPage(params: {
     .map((r) => mapping.fromRemote(r as Record<string, unknown>) as unknown as ActivityRevision);
 
   return { rows: pageRows, error: null, limit, offset, hasMore };
+}
+
+export interface ModuleCatalogResult {
+  modules: ModuleDefinition[];
+  source: 'supabase' | 'fallback';
+  error: string | null;
+}
+
+/**
+ * Reads the canonical 15-module catalog from core.module_catalog (migration 0006),
+ * falling back to the local MODULE_REGISTRY if offline or unauthenticated.
+ */
+export async function fetchCanonicalModuleCatalog(
+  client: SupabaseClient
+): Promise<ModuleCatalogResult> {
+  const res = await getTable(client, 'core', 'module_catalog')
+    .select('slug, name, description, category, sort_order, is_core')
+    .order('sort_order', { ascending: true });
+
+  if (res.error || !Array.isArray(res.data) || res.data.length === 0) {
+    return {
+      modules: [...MODULE_REGISTRY],
+      source: 'fallback',
+      error: res.error?.message ?? null,
+    };
+  }
+
+  const localBySlug = new Map(MODULE_REGISTRY.map((m) => [m.slug, m]));
+  const parsed: ModuleDefinition[] = [];
+  for (const raw of res.data as Array<Record<string, unknown>>) {
+    const slug = asString(raw.slug) as ModuleSlug;
+    const localDef = localBySlug.get(slug);
+    if (!localDef) continue;
+    const cat = asString(raw.category);
+    const group: ModuleDefinition['group'] =
+      cat === 'Core' || cat === 'Life' || cat === 'System' ? cat : localDef.group;
+    parsed.push({
+      slug,
+      name: asString(raw.name, localDef.name),
+      shortName: localDef.shortName,
+      description: asString(raw.description, localDef.description),
+      group,
+      isCore: typeof raw.is_core === 'boolean' ? raw.is_core : localDef.isCore,
+    });
+  }
+
+  // Merge any canonical local modules missing from an older DB row set (e.g. legacy 13-module state)
+  const seen = new Set(parsed.map((m) => m.slug));
+  for (const def of MODULE_REGISTRY) {
+    if (!seen.has(def.slug)) parsed.push(def);
+  }
+
+  return {
+    modules: parsed,
+    source: 'supabase',
+    error: null,
+  };
 }
 

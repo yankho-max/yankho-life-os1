@@ -7,6 +7,7 @@ import {
   loadWorkspaceFromIDB,
   saveWorkspaceToIDB,
 } from './idb.ts';
+import { isLockedModule, normalizeEnabledModules } from './modules.ts';
 import { buildSampleWorkspace } from './sampleData.ts';
 import { getSupabaseClient, getSupabaseConfig } from './supabase.ts';
 import {
@@ -245,6 +246,11 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
         setData({
           ...empty,
           ...persisted,
+          settings: {
+            ...empty.settings,
+            ...persisted.settings,
+            enabledModules: normalizeEnabledModules(persisted.settings.enabledModules),
+          },
           activities: Array.isArray(persisted.activities) ? persisted.activities : [],
           activityRevisions: Array.isArray(persisted.activityRevisions)
             ? persisted.activityRevisions
@@ -584,12 +590,12 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
 
   const toggleModule = useCallback(
     (slug: ModuleSlug) => {
-      if (slug === 'administration' || slug === 'command-centre') return;
-      const current = dataRef.current.settings.enabledModules;
+      if (isLockedModule(slug)) return;
+      const current = normalizeEnabledModules(dataRef.current.settings.enabledModules);
       const next = current.includes(slug)
         ? current.filter((m) => m !== slug)
         : [...current, slug];
-      updateSettings({ enabledModules: next });
+      updateSettings({ enabledModules: normalizeEnabledModules(next) });
     },
     [updateSettings]
   );

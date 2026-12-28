@@ -134,6 +134,41 @@ export const MODULE_REGISTRY: ModuleDefinition[] = [
 
 export const ALL_MODULE_SLUGS: ModuleSlug[] = MODULE_REGISTRY.map((m) => m.slug);
 
+export const LOCKED_MODULE_SLUGS: ModuleSlug[] = [
+  'command-centre',
+  'james',
+  'integrations',
+  'administration',
+];
+
+const VALID_MODULE_SLUG_SET = new Set<ModuleSlug>(ALL_MODULE_SLUGS);
+const LOCKED_MODULE_SLUG_SET = new Set<ModuleSlug>(LOCKED_MODULE_SLUGS);
+
+export function isLockedModule(slug: ModuleSlug): boolean {
+  return LOCKED_MODULE_SLUG_SET.has(slug);
+}
+
+/**
+ * Reconciles enabled_modules against the canonical 15-module catalog
+ * (preserving user toggles while filtering invalid slugs and ensuring
+ * required core/system modules remain present even on older 13-module DB rows).
+ */
+export function normalizeEnabledModules(raw: unknown): ModuleSlug[] {
+  if (!Array.isArray(raw)) {
+    return [...ALL_MODULE_SLUGS];
+  }
+  const picked = new Set<ModuleSlug>();
+  for (const item of raw) {
+    if (typeof item === 'string' && VALID_MODULE_SLUG_SET.has(item as ModuleSlug)) {
+      picked.add(item as ModuleSlug);
+    }
+  }
+  for (const locked of LOCKED_MODULE_SLUGS) {
+    picked.add(locked);
+  }
+  return ALL_MODULE_SLUGS.filter((slug) => picked.has(slug));
+}
+
 export function getModuleBySlug(slug: ModuleSlug): ModuleDefinition {
   return MODULE_REGISTRY.find((m) => m.slug === slug) ?? MODULE_REGISTRY[0];
 }

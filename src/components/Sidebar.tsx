@@ -17,7 +17,7 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import { MODULE_REGISTRY } from '../lib/modules.ts';
+import { isLockedModule, MODULE_REGISTRY } from '../lib/modules.ts';
 import type { ModuleSlug } from '../types/os.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
@@ -71,11 +71,7 @@ export function Sidebar({
           const items = MODULE_REGISTRY.filter(
             (m) =>
               m.group === group &&
-              (m.slug === 'administration' ||
-                m.slug === 'command-centre' ||
-                m.slug === 'james' ||
-                m.slug === 'integrations' ||
-                enabledModules.includes(m.slug))
+              (isLockedModule(m.slug) || enabledModules.includes(m.slug))
           );
           if (items.length === 0) return null;
           return (

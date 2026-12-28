@@ -89,6 +89,7 @@ export async function runOrchestratorTurn(
   const contextBundle = await buildUnifiedContext({
     workspaceId: principal.workspaceId,
     userId: principal.userId,
+    userRole: principal.role,
     snapshot: req.contextSnapshot,
     jamesRepo: repo,
   });

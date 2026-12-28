@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { MoreHorizontal, Timer, X } from 'lucide-react';
-import { MODULE_REGISTRY } from '../lib/modules.ts';
+import { isLockedModule, MODULE_REGISTRY } from '../lib/modules.ts';
 import type { ModuleSlug } from '../types/os.ts';
 import { MODULE_ICONS } from './Sidebar.tsx';
 
@@ -99,12 +99,7 @@ export function MobileNav({
             )}
             <div className="p-4 grid grid-cols-2 gap-2">
               {MODULE_REGISTRY.filter(
-                (m) =>
-                  m.slug === 'administration' ||
-                  m.slug === 'command-centre' ||
-                  m.slug === 'james' ||
-                  m.slug === 'integrations' ||
-                  enabledModules.includes(m.slug)
+                (m) => isLockedModule(m.slug) || enabledModules.includes(m.slug)
               ).map((mod) => {
                 const Icon = MODULE_ICONS[mod.slug];
                 const active = activeModule === mod.slug;
