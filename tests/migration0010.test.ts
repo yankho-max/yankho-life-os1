@@ -20,6 +20,7 @@ describe('Migration 0010 and repository migration consistency audit', () => {
       '0008_integrations_and_context.sql',
       '0009_activity_capture_and_timers.sql',
       '0010_service_role_credential_vault_access.sql',
+      '0011_private_schema_and_legacy_registry_hardening.sql',
     ]);
 
     const prefixes = files.map((f) => f.split('_')[0]);
