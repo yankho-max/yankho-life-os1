@@ -62,13 +62,61 @@ export const YANKHO_TOOLS: AIToolDefinition[] = [
     },
   },
   {
-    name: 'delete_record',
-    description: 'Propose permanently deleting a record. Always requires explicit user confirmation.',
+    name: 'propose_memory',
+    description: 'Propose saving a structured long-term memory for James. Requires explicit user approval before becoming permanent.',
+    sensitivity: 'write',
+    parameters: {
+      type: 'object',
+      properties: {
+        category: {
+          type: 'string',
+          description: 'Structured memory category',
+          enum: [
+            'profile_preference',
+            'historical_fact',
+            'goal_commitment',
+            'decision',
+            'ongoing_project',
+            'approved_pattern',
+            'contextual_observation',
+          ],
+        },
+        title: { type: 'string', description: 'Short memory title' },
+        content: { type: 'string', description: 'Concise factual statement to remember' },
+        provenanceLabel: { type: 'string', description: 'Where this fact came from' },
+        confidence: { type: 'number', description: 'Confidence score between 0.0 and 1.0' },
+      },
+      required: ['category', 'title', 'content'],
+    },
+  },
+  {
+    name: 'create_calendar_event',
+    description: 'Propose creating a Google Calendar event. Requires explicit confirmation AND separate calendar.write permission.',
     sensitivity: 'sensitive',
     parameters: {
       type: 'object',
       properties: {
-        entityType: { type: 'string', description: 'Entity collection name', enum: ['task', 'goal', 'habit', 'transaction', 'course', 'project', 'note'] },
+        summary: { type: 'string', description: 'Event title' },
+        startIso: { type: 'string', description: 'ISO 8601 start timestamp with timezone' },
+        endIso: { type: 'string', description: 'ISO 8601 end timestamp with timezone' },
+        location: { type: 'string', description: 'Optional event location' },
+        description: { type: 'string', description: 'Optional event description' },
+      },
+      required: ['summary', 'startIso', 'endIso'],
+    },
+  },
+  {
+    name: 'delete_record',
+    description: 'Propose permanently deleting a record. Always requires explicit owner/admin confirmation.',
+    sensitivity: 'sensitive',
+    parameters: {
+      type: 'object',
+      properties: {
+        entityType: {
+          type: 'string',
+          description: 'Entity collection name',
+          enum: ['task', 'goal', 'habit', 'transaction', 'course', 'project', 'note'],
+        },
         recordId: { type: 'string', description: 'Record ID to delete' },
         reason: { type: 'string', description: 'Short reason for deletion' },
       },
@@ -87,20 +135,18 @@ export function classifyToolCall(name: string): {
   reason: string;
 } {
   const sensitivity = SENSITIVITY_MAP.get(name) ?? 'sensitive';
-  // Enforce human-in-the-loop confirmation on every state-changing AI action
-  // and flag sensitive/destructive actions explicitly.
   if (sensitivity === 'sensitive') {
     return {
       sensitivity: 'sensitive',
       requiresConfirmation: true,
-      reason: 'Sensitive financial, destructive, or external action requires explicit user confirmation.',
+      reason: 'Sensitive financial, destructive, or external commitment requires explicit user confirmation.',
     };
   }
   if (sensitivity === 'write') {
     return {
       sensitivity: 'write',
       requiresConfirmation: true,
-      reason: 'Review proposed workspace change before committing it.',
+      reason: 'State-changing action requires explicit user review and confirmation before execution.',
     };
   }
   return {

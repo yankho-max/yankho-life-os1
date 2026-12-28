@@ -11,6 +11,8 @@ export type ModuleSlug =
   | 'knowledge'
   | 'experiences'
   | 'analytics'
+  | 'james'
+  | 'integrations'
   | 'administration';
 
 export type Priority = 'low' | 'medium' | 'high' | 'critical';

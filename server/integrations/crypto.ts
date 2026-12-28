@@ -1,0 +1,84 @@
+import crypto from 'node:crypto';
+
+let ephemeralDevKey: Buffer | null = null;
+
+function resolveEncryptionKey(): Buffer {
+  const raw = (process.env.CREDENTIAL_ENCRYPTION_KEY || '').trim();
+  if (raw) {
+    if (/^[0-9a-f]{64}$/i.test(raw)) {
+      return Buffer.from(raw, 'hex');
+    }
+    return crypto.createHash('sha256').update(raw, 'utf8').digest();
+  }
+  if (!ephemeralDevKey) {
+    ephemeralDevKey = crypto.randomBytes(32);
+  }
+  return ephemeralDevKey;
+}
+
+export function isEncryptionKeyConfigured(): boolean {
+  return Boolean((process.env.CREDENTIAL_ENCRYPTION_KEY || '').trim());
+}
+
+export interface EncryptedTokenPayload {
+  accessTokenEnc: string;
+  refreshTokenEnc: string | null;
+  iv: string;
+  authTag: string;
+  keyVersion: number;
+}
+
+/**
+ * Encrypts access + refresh tokens together using AES-256-GCM.
+ * Never logs or persists plaintext tokens.
+ */
+export function encryptTokenSet(accessToken: string, refreshToken: string | null): EncryptedTokenPayload {
+  const key = resolveEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+
+  const envelope = JSON.stringify({ accessToken, refreshToken });
+  const encrypted = Buffer.concat([cipher.update(envelope, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+
+  // Also encrypt refreshToken separately into its own slot if present so rotation audits stay clear
+  let refreshTokenEnc: string | null = null;
+  if (refreshToken) {
+    const rCipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const rBuf = Buffer.concat([rCipher.update(refreshToken, 'utf8'), rCipher.final()]);
+    refreshTokenEnc = `${rBuf.toString('base64')}.${rCipher.getAuthTag().toString('base64')}`;
+  }
+
+  return {
+    accessTokenEnc: encrypted.toString('base64'),
+    refreshTokenEnc,
+    iv: iv.toString('base64'),
+    authTag: authTag.toString('base64'),
+    keyVersion: 1,
+  };
+}
+
+export function decryptTokenSet(payload: EncryptedTokenPayload): {
+  accessToken: string;
+  refreshToken: string | null;
+} {
+  const key = resolveEncryptionKey();
+  const iv = Buffer.from(payload.iv, 'base64');
+  const authTag = Buffer.from(payload.authTag, 'base64');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(authTag);
+
+  const decrypted = Buffer.concat([
+    decipher.update(Buffer.from(payload.accessTokenEnc, 'base64')),
+    decipher.final(),
+  ]).toString('utf8');
+
+  const parsed = JSON.parse(decrypted) as { accessToken?: string; refreshToken?: string | null };
+  if (!parsed.accessToken || typeof parsed.accessToken !== 'string') {
+    throw new Error('Decrypted credential envelope is invalid.');
+  }
+  return {
+    accessToken: parsed.accessToken,
+    refreshToken: typeof parsed.refreshToken === 'string' ? parsed.refreshToken : null,
+  };
+}

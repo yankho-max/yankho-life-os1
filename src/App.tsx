@@ -20,6 +20,8 @@ import { RelationshipsModule } from './modules/RelationshipsModule.tsx';
 import { KnowledgeModule } from './modules/KnowledgeModule.tsx';
 import { ExperiencesModule } from './modules/ExperiencesModule.tsx';
 import { AnalyticsModule } from './modules/AnalyticsModule.tsx';
+import { JamesModule } from './modules/JamesModule.tsx';
+import { IntegrationsModule } from './modules/IntegrationsModule.tsx';
 import { AdministrationModule } from './modules/AdministrationModule.tsx';
 
 function WorkspaceShell() {
@@ -75,8 +77,12 @@ function WorkspaceShell() {
         return <ExperiencesModule />;
       case 'analytics':
         return <AnalyticsModule />;
+      case 'james':
+        return <JamesModule onOpenAI={() => setAiOpen(true)} onOpenAuth={() => setAuthOpen(true)} />;
+      case 'integrations':
+        return <IntegrationsModule onOpenAuth={() => setAuthOpen(true)} />;
       case 'administration':
-        return <AdministrationModule onOpenAuth={() => setAuthOpen(true)} />;
+        return <AdministrationModule onOpenAuth={() => setAuthOpen(true)} onNavigate={setActiveModule} />;
     }
   };
 

@@ -1,12 +1,14 @@
 import {
   BarChart3,
   BookOpen,
+  Bot,
   Briefcase,
   Compass,
   FolderKanban,
   GraduationCap,
   HeartPulse,
   LayoutDashboard,
+  Plug,
   Repeat,
   Settings,
   Sparkles,
@@ -31,6 +33,8 @@ export const MODULE_ICONS: Record<ModuleSlug, typeof LayoutDashboard> = {
   knowledge: BookOpen,
   experiences: Compass,
   analytics: BarChart3,
+  james: Bot,
+  integrations: Plug,
   administration: Settings,
 };
 
@@ -66,6 +70,8 @@ export function Sidebar({
               m.group === group &&
               (m.slug === 'administration' ||
                 m.slug === 'command-centre' ||
+                m.slug === 'james' ||
+                m.slug === 'integrations' ||
                 enabledModules.includes(m.slug))
           );
           if (items.length === 0) return null;

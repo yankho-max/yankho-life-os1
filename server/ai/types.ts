@@ -46,6 +46,18 @@ export interface ChatTurnResponse {
   provider: AIProviderId;
   model: string;
   agent: AgentRoleId;
+  routedAgent?: AgentRoleId;
+  runId?: string;
+  contextSources?: Array<{
+    id: string;
+    sourceClass: 'original_source' | 'derived_metric' | 'ai_insight' | 'approved_memory';
+    provider: string;
+    title: string;
+    timestamp: string;
+  }>;
+  uncertaintyNotes?: string[];
+  escalatedToUser?: boolean;
+  persistenceMode?: 'supabase' | 'memory';
   text: string;
   toolCalls: ProposedToolCall[];
   executedAt: string;

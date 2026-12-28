@@ -30,7 +30,9 @@ interface ProposedCall {
   confirmationSignature?: string;
   confirmationExpiresAt?: string;
   requiredRoles?: string[];
-  resolution?: 'confirmed' | 'cancelled';
+  resolution?: 'executed' | 'approved_failed' | 'cancelled';
+  executionStatus?: 'not_executed' | 'succeeded' | 'failed';
+  executionResult?: Record<string, unknown> | null;
   resolutionError?: string;
 }
 
@@ -40,6 +42,15 @@ interface ChatMessage {
   text: string;
   provider?: string;
   model?: string;
+  routedAgent?: string;
+  uncertaintyNotes?: string[];
+  escalatedToUser?: boolean;
+  contextSources?: Array<{
+    id: string;
+    sourceClass: string;
+    provider: string;
+    title: string;
+  }>;
   toolCalls?: ProposedCall[];
   isError?: boolean;
 }
@@ -170,6 +181,15 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         text?: string;
         model?: string;
         provider?: string;
+        routedAgent?: string;
+        uncertaintyNotes?: string[];
+        escalatedToUser?: boolean;
+        contextSources?: Array<{
+          id: string;
+          sourceClass: string;
+          provider: string;
+          title: string;
+        }>;
         toolCalls?: ProposedCall[];
         error?: string;
       };
@@ -194,7 +214,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
 
       const calls = body.toolCalls ?? [];
       logAIExecution({
-        agentRole: agent,
+        agentRole: body.routedAgent ?? agent,
         provider: body.provider ?? provider,
         model: body.model ?? 'unknown',
         promptSummary: trimmed.slice(0, 120),
@@ -210,6 +230,10 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
           text: body.text ?? '',
           provider: body.provider ?? provider,
           model: body.model,
+          routedAgent: body.routedAgent,
+          uncertaintyNotes: body.uncertaintyNotes,
+          escalatedToUser: body.escalatedToUser,
+          contextSources: body.contextSources,
           toolCalls: calls,
         },
       ]);
@@ -252,6 +276,10 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
 
     let approvedToolName = call.name;
     let approvedArgs: Record<string, unknown> = call.arguments;
+    let serverExecuted = false;
+    let serverExecutionStatus: 'not_executed' | 'succeeded' | 'failed' = 'not_executed';
+    let serverExecutionResult: Record<string, unknown> | null = null;
+    let serverExecutionError: string | null = null;
 
     try {
       const confirmRes = await fetch('/api/ai/confirm', {
@@ -270,6 +298,10 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
       const confirmBody = (await confirmRes.json()) as {
         toolName?: string;
         arguments?: Record<string, unknown>;
+        executed?: boolean;
+        executionStatus?: 'not_executed' | 'succeeded' | 'failed';
+        executionResult?: Record<string, unknown> | null;
+        executionError?: string | null;
         error?: string;
       };
       if (!confirmRes.ok) {
@@ -278,6 +310,10 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
       }
       if (confirmBody.toolName) approvedToolName = confirmBody.toolName;
       if (confirmBody.arguments) approvedArgs = confirmBody.arguments;
+      serverExecuted = Boolean(confirmBody.executed);
+      serverExecutionStatus = confirmBody.executionStatus ?? (serverExecuted ? 'succeeded' : 'failed');
+      serverExecutionResult = confirmBody.executionResult ?? null;
+      serverExecutionError = confirmBody.executionError ?? null;
     } catch (err) {
       setCallError(
         msgId,
@@ -287,6 +323,33 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
       return;
     }
 
+    // Never claim or mirror a server mutation unless the server explicitly reported executed: true
+    if (!serverExecuted) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? {
+                ...m,
+                toolCalls: m.toolCalls?.map((tc) =>
+                  tc.id === call.id
+                    ? {
+                        ...tc,
+                        resolution: 'approved_failed',
+                        executionStatus: serverExecutionStatus,
+                        executionResult: serverExecutionResult,
+                        resolutionError:
+                          serverExecutionError ?? 'Approved on server, but execution did not succeed.',
+                      }
+                    : tc
+                ),
+              }
+            : m
+        )
+      );
+      return;
+    }
+
+    // Mirror successful server-executed Life OS mutations into local state so UI refreshes immediately
     const args = approvedArgs;
     if (approvedToolName === 'create_task') {
       upsertItem('tasks', {
@@ -296,7 +359,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         status: 'todo',
         dueDate: typeof args.dueDate === 'string' ? args.dueDate : null,
         isDailyPriority: args.priority === 'high' || args.priority === 'critical',
-        notes: 'Created via Yankho Intelligence (server-confirmed)',
+        notes: 'Created via James (server-executed)',
       });
     } else if (approvedToolName === 'create_goal') {
       upsertItem('goals', {
@@ -305,7 +368,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         status: 'active',
         progressPercent: 0,
         targetDate: typeof args.targetDate === 'string' ? args.targetDate : null,
-        description: 'Created via Yankho Intelligence (server-confirmed)',
+        description: 'Created via James (server-executed)',
       });
     } else if (approvedToolName === 'record_transaction') {
       const minor = Math.max(1, Math.round(Number(args.amountMinor ?? 0)));
@@ -317,7 +380,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         amountMinor: minor,
         currency: (args.currency as CurrencyCode) || data.settings.defaultCurrency,
         occurredOn: typeof args.occurredOn === 'string' ? args.occurredOn : todayISO(),
-        notes: 'Server-confirmed from Yankho Intelligence proposal',
+        notes: 'Server-executed via James confirmation gate',
       });
     } else if (approvedToolName === 'create_reminder_rule') {
       upsertItem('automationRules', {
@@ -341,7 +404,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
       };
       const col = map[entityType];
       if (col && recordId) {
-        deleteItem(col, recordId, `Server-confirmed AI deletion (${entityType})`);
+        deleteItem(col, recordId, `Server-executed James deletion (${entityType})`);
       }
     }
 
@@ -351,7 +414,15 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
           ? {
               ...m,
               toolCalls: m.toolCalls?.map((tc) =>
-                tc.id === call.id ? { ...tc, resolution: 'confirmed', resolutionError: undefined } : tc
+                tc.id === call.id
+                  ? {
+                      ...tc,
+                      resolution: 'executed',
+                      executionStatus: 'succeeded',
+                      executionResult: serverExecutionResult,
+                      resolutionError: undefined,
+                    }
+                  : tc
               ),
             }
           : m
@@ -473,12 +544,24 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
                   : 'border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#111827] text-slate-800 dark:text-slate-200 mr-4'
               }`}
             >
-              {msg.provider && (
-                <div className="mb-1.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                  {msg.provider}{msg.model ? ` · ${msg.model}` : ''}
+              {(msg.provider || msg.routedAgent) && (
+                <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                  {msg.provider && <span>{msg.provider}{msg.model ? ` · ${msg.model}` : ''}</span>}
+                  {msg.routedAgent && <span>agent: {msg.routedAgent}</span>}
+                  {msg.contextSources && msg.contextSources.length > 0 && (
+                    <span>sources: {msg.contextSources.length}</span>
+                  )}
                 </div>
               )}
               <div className="whitespace-pre-wrap">{msg.text}</div>
+
+              {msg.uncertaintyNotes && msg.uncertaintyNotes.length > 0 && (
+                <div className="mt-2.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 px-2.5 py-2 text-[11px] text-amber-900 dark:text-amber-200 space-y-1">
+                  {msg.uncertaintyNotes.map((note, idx) => (
+                    <p key={idx}>{note}</p>
+                  ))}
+                </div>
+              )}
 
               {msg.toolCalls && msg.toolCalls.length > 0 && (
                 <div className="mt-3 space-y-2">
@@ -508,13 +591,30 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
                         </p>
                       )}
                       {call.resolution ? (
-                        <div className="mt-2 flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                          <Check className="w-3.5 h-3.5" />
-                          <span>
-                            {call.resolution === 'confirmed'
-                              ? 'Server-confirmed and saved to workspace.'
-                              : 'Cancelled — no changes made.'}
-                          </span>
+                        <div className="mt-2 space-y-1">
+                          <div
+                            className={`flex items-center gap-1.5 text-[11px] font-medium ${
+                              call.resolution === 'executed'
+                                ? 'text-emerald-700 dark:text-emerald-300'
+                                : call.resolution === 'approved_failed'
+                                ? 'text-amber-700 dark:text-amber-300'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>
+                              {call.resolution === 'executed'
+                                ? 'Approved & executed on server.'
+                                : call.resolution === 'approved_failed'
+                                ? 'Approved — execution failed on server (no silent fallback).'
+                                : 'Rejected — no changes made.'}
+                            </span>
+                          </div>
+                          {call.executionResult && (
+                            <div className="text-[10px] font-mono text-slate-500 break-words">
+                              Result: {JSON.stringify(call.executionResult)}
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <div className="mt-2.5 flex items-center gap-2">

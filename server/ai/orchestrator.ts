@@ -1,14 +1,17 @@
+import { getAgentDefinition, isToolAllowedForAgent, routeSpecialist } from '../james/agentRegistry.ts';
+import { buildUnifiedContext } from '../james/contextEngine.ts';
+import { getJamesRepository } from '../james/store.ts';
 import { issueConfirmationToken } from './confirmations.ts';
 import { GeminiAdapter } from './adapters/gemini.ts';
 import { OpenAIAdapter } from './adapters/openai.ts';
 import { AnthropicAdapter } from './adapters/anthropic.ts';
 import { classifyToolCall, YANKHO_TOOLS } from './tools.ts';
 import type {
-  AgentRoleId,
   AIProviderAdapter,
   AIProviderId,
   ChatTurnRequest,
   ChatTurnResponse,
+  ProposedToolCall,
 } from './types.ts';
 
 const adapters = new Map<AIProviderId, AIProviderAdapter>([
@@ -17,20 +20,42 @@ const adapters = new Map<AIProviderId, AIProviderAdapter>([
   ['anthropic', new AnthropicAdapter()],
 ]);
 
-const AGENT_PROMPTS: Record<AgentRoleId, string> = {
-  orchestrator:
-    'You are Yankho Intelligence, the executive orchestrator inside Yankho Life OS. Give grounded, concise, practical guidance using ONLY the real workspace records provided below.',
-  planner:
-    'You are the Daily Planner specialist inside Yankho Life OS. Prioritize high-leverage tasks, realistic time-blocking, and deadline risk using ONLY the supplied records.',
-  academics:
-    'You are the Academics specialist inside Yankho Life OS. Analyze courses, credits, weighted assessments, GPA trends, and upcoming deadlines using ONLY the supplied records.',
-  finance:
-    'You are the Finance specialist inside Yankho Life OS. Respect integer minor-unit currency values accurately (100 minor units = 1.00 major unit for USD/GBP/EUR). Never invent balances.',
-  goals_habits:
-    'You are the Goals & Habits specialist inside Yankho Life OS. Evaluate goal milestones, habit streaks, and consistency based strictly on stored records.',
-  projects:
-    'You are the Projects specialist inside Yankho Life OS. Review active projects, budgets, target dates, and bottlenecks from the provided records.',
-};
+const UNCERTAINTY_PATTERNS = [
+  /\buncertain\b/i,
+  /\bnot sure\b/i,
+  /\bcannot verify\b/i,
+  /\bmissing data\b/i,
+  /\binsufficient (?:data|information|context)\b/i,
+  /\bplease confirm\b/i,
+  /\bneed more information\b/i,
+  /\bcould you clarify\b/i,
+  /\bdon't have access\b/i,
+  /\bno connected\b/i,
+];
+
+function detectUncertaintyNotes(params: {
+  prompt: string;
+  responseText: string;
+  hasExternalCalendar: boolean;
+  blockedTools: string[];
+}): string[] {
+  const notes: string[] = [];
+  if (UNCERTAINTY_PATTERNS.some((re) => re.test(params.responseText))) {
+    notes.push('James flagged uncertainty or missing data and requested user clarification before acting.');
+  }
+  if (
+    /\b(calendar|meeting|schedule|event)\b/i.test(params.prompt) &&
+    !params.hasExternalCalendar
+  ) {
+    notes.push('No synced Google Calendar events were available in unified context (read-only connector not yet connected or empty).');
+  }
+  if (params.blockedTools.length > 0) {
+    notes.push(
+      `Permission gateway blocked unauthorized specialist tool request(s): ${params.blockedTools.join(', ')}.`
+    );
+  }
+  return notes;
+}
 
 export function getProviderAvailability() {
   return {
@@ -44,6 +69,7 @@ export async function runOrchestratorTurn(
   req: ChatTurnRequest,
   principal: { userId: string; workspaceId: string; role: string }
 ): Promise<ChatTurnResponse> {
+  const startedAt = Date.now();
   const adapter = adapters.get(req.provider);
   if (!adapter) {
     throw new Error(`Unsupported AI provider: ${req.provider}`);
@@ -56,63 +82,190 @@ export async function runOrchestratorTurn(
     throw err;
   }
 
-  const serializedContext = JSON.stringify(req.contextSnapshot ?? {}, null, 0).slice(0, 14000);
-  const systemInstruction = [
-    AGENT_PROMPTS[req.agent] ?? AGENT_PROMPTS.orchestrator,
-    'Rules:',
-    '- Never fabricate metrics, tasks, transactions, or grades that are not in the workspace snapshot.',
-    '- When a state-changing action is requested, emit the appropriate tool call so the user can review and confirm it.',
-    '- Never claim an action has already been saved; state that it is proposed for confirmation.',
-    '- Keep responses concise, structured, and plain-spoken.',
-    `Current Workspace Snapshot (JSON): ${serializedContext}`,
-  ].join('\n');
-
-  const result = await adapter.runTurn({
-    systemInstruction,
-    prompt: req.prompt.slice(0, 4000),
-    history: Array.isArray(req.history) ? req.history : [],
-    tools: YANKHO_TOOLS,
+  const repo = getJamesRepository();
+  const routedAgent = routeSpecialist(req.prompt, req.agent);
+  const agentDef = getAgentDefinition(routedAgent);
+  const identity = await repo.getIdentity(principal.workspaceId);
+  const contextBundle = await buildUnifiedContext({
+    workspaceId: principal.workspaceId,
+    snapshot: req.contextSnapshot,
+    jamesRepo: repo,
   });
 
-  const toolCalls = result.rawCalls.map((call) => {
-    const policy = classifyToolCall(call.name);
-    if (policy.requiresConfirmation) {
-      const issued = issueConfirmationToken({
-        userId: principal.userId,
-        workspaceId: principal.workspaceId,
-        toolName: call.name,
-        arguments: call.arguments,
-        sensitivity: policy.sensitivity,
-      });
+  const allowedToolDefs = YANKHO_TOOLS.filter((t) => agentDef.allowedTools.includes(t.name));
+  const serializedContext = JSON.stringify(
+    contextBundle.items.map((item) => ({
+      sourceClass: item.sourceClass,
+      provider: item.provider,
+      sourceRef: item.sourceRef,
+      title: item.title,
+      content: item.content,
+      timestamp: item.timestamp,
+      confidence: item.confidence,
+    })),
+    null,
+    0
+  ).slice(0, 14000);
+
+  const systemInstruction = [
+    `Identity: ${identity.displayName} — ${identity.roleSummary}`,
+    `Personality traits: ${identity.personalityTraits.join(', ')}. Style: ${identity.communicationStyle}. Autonomy mode: ${identity.autonomyLevel}.`,
+    `Active Specialist: ${agentDef.name} (${agentDef.domain}).`,
+    agentDef.systemPrompt,
+    'Operating Rules:',
+    '- Distinguish clearly between original_source records, derived_metric calculations, and approved_memory facts.',
+    '- Never invent balances, grades, calendar events, emails, or memories not present in the context below.',
+    `- If confidence is below ${identity.escalationConfidenceThreshold} or required data is missing, explicitly state uncertainty and ask the user to clarify.`,
+    '- Never claim a state-changing action has already executed; emit the appropriate tool call so the user can review and confirm it.',
+    '- To save a durable lesson or user preference for future sessions, emit propose_memory (never assume unapproved observations are facts).',
+    '- Keep responses concise, structured, and plain-spoken.',
+    `Authorized Unified Context (JSON): ${serializedContext}`,
+  ].join('\n');
+
+  let result: Awaited<ReturnType<AIProviderAdapter['runTurn']>>;
+  try {
+    result = await adapter.runTurn({
+      systemInstruction,
+      prompt: req.prompt.slice(0, 4000),
+      history: Array.isArray(req.history) ? req.history : [],
+      tools: allowedToolDefs,
+    });
+  } catch (err) {
+    await repo.recordAgentRun({
+      workspaceId: principal.workspaceId,
+      userId: principal.userId,
+      agentRole: routedAgent,
+      provider: req.provider,
+      model: adapter.defaultModel,
+      promptSummary: req.prompt.slice(0, 200),
+      contextSources: contextBundle.items.slice(0, 20).map((i) => ({
+        id: i.id,
+        sourceClass: i.sourceClass,
+        provider: i.provider,
+        title: i.title,
+        timestamp: i.timestamp,
+      })),
+      proposedToolCount: 0,
+      uncertaintyNotes: [],
+      escalatedToUser: false,
+      status: 'error',
+      errorMessage: err instanceof Error ? err.message : 'Model adapter failure.',
+      durationMs: Date.now() - startedAt,
+      completedAt: new Date().toISOString(),
+    });
+    throw err;
+  }
+
+  const permittedCalls = result.rawCalls.filter((call) => isToolAllowedForAgent(routedAgent, call.name));
+  const blockedTools = result.rawCalls
+    .filter((call) => !isToolAllowedForAgent(routedAgent, call.name))
+    .map((c) => c.name);
+
+  const hasExternalCalendar = contextBundle.items.some((i) => i.provider === 'google_calendar');
+  const uncertaintyNotes = detectUncertaintyNotes({
+    prompt: req.prompt,
+    responseText: result.text,
+    hasExternalCalendar,
+    blockedTools,
+  });
+  const escalatedToUser = uncertaintyNotes.length > 0;
+  const completedAt = new Date().toISOString();
+  const contextSources = contextBundle.items.slice(0, 25).map((i) => ({
+    id: i.id,
+    sourceClass: i.sourceClass,
+    provider: i.provider,
+    title: i.title,
+    timestamp: i.timestamp,
+  }));
+
+  // Record agent run FIRST so confirmation rows have a valid FK agent_run_id in Postgres
+  const runRecord = await repo.recordAgentRun({
+    workspaceId: principal.workspaceId,
+    userId: principal.userId,
+    agentRole: routedAgent,
+    provider: req.provider,
+    model: result.model,
+    promptSummary: req.prompt.slice(0, 200),
+    contextSources,
+    proposedToolCount: permittedCalls.length,
+    uncertaintyNotes,
+    escalatedToUser,
+    status: escalatedToUser ? 'escalated' : 'completed',
+    errorMessage: null,
+    durationMs: Date.now() - startedAt,
+    completedAt,
+  });
+
+  const toolCalls: ProposedToolCall[] = await Promise.all(
+    permittedCalls.map(async (call) => {
+      const policy = classifyToolCall(call.name);
+      if (policy.requiresConfirmation) {
+        const issued = await issueConfirmationToken(
+          {
+            userId: principal.userId,
+            workspaceId: principal.workspaceId,
+            toolName: call.name,
+            arguments: call.arguments,
+            sensitivity: policy.sensitivity,
+            agentRunId: runRecord.id,
+          },
+          repo
+        );
+        return {
+          id: call.id,
+          name: call.name,
+          arguments: call.arguments,
+          sensitivity: policy.sensitivity,
+          requiresConfirmation: true,
+          reason: policy.reason,
+          confirmationId: issued.confirmationId,
+          confirmationSignature: issued.signature,
+          confirmationExpiresAt: issued.expiresAt,
+          requiredRoles: issued.requiredRoles,
+        };
+      }
       return {
         id: call.id,
         name: call.name,
         arguments: call.arguments,
         sensitivity: policy.sensitivity,
-        requiresConfirmation: true,
+        requiresConfirmation: false,
         reason: policy.reason,
-        confirmationId: issued.confirmationId,
-        confirmationSignature: issued.signature,
-        confirmationExpiresAt: issued.expiresAt,
-        requiredRoles: issued.requiredRoles,
       };
-    }
-    return {
-      id: call.id,
-      name: call.name,
-      arguments: call.arguments,
-      sensitivity: policy.sensitivity,
-      requiresConfirmation: false,
-      reason: policy.reason,
-    };
-  });
+    })
+  );
+
+  if (escalatedToUser || toolCalls.some((t) => t.requiresConfirmation)) {
+    await repo.recordDecision({
+      workspaceId: principal.workspaceId,
+      runId: runRecord.id,
+      title:
+        toolCalls.length > 0
+          ? `Proposed ${toolCalls.length} action(s) via ${agentDef.name}`
+          : `Escalated uncertainty in ${agentDef.name}`,
+      rationale:
+        uncertaintyNotes.length > 0
+          ? uncertaintyNotes.join(' ')
+          : `Model proposed ${toolCalls.map((t) => t.name).join(', ')} pending human confirmation.`,
+      confidence: escalatedToUser ? 0.45 : 0.75,
+      sourceAttributions: contextSources.slice(0, 8).map((s) => `${s.provider}:${s.title}`),
+      status: 'recorded',
+      createdBy: principal.userId,
+    });
+  }
 
   return {
     provider: req.provider,
     model: result.model,
     agent: req.agent,
+    routedAgent,
+    runId: runRecord.id,
+    contextSources,
+    uncertaintyNotes,
+    escalatedToUser,
+    persistenceMode: repo.persistenceMode,
     text: result.text,
     toolCalls,
-    executedAt: new Date().toISOString(),
+    executedAt: completedAt,
   };
 }

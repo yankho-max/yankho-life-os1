@@ -41,7 +41,7 @@ beforeAll(async () => {
   const app = createApiApp({
     authenticate: fakeAuth,
     orchestrate: async (_req, principal) => {
-      const issued = issueConfirmationToken({
+      const issued = await issueConfirmationToken({
         userId: principal.userId,
         workspaceId: principal.workspaceId,
         toolName: 'delete_record',
@@ -179,10 +179,17 @@ describe('/api/ai/chat & /api/ai/confirm authentication and authorization', () =
     expect(approved.status).toBe(200);
     const approvedBody = (await approved.json()) as {
       status: string;
+      executed: boolean;
+      executionStatus: string;
+      executionError: string | null;
       toolName: string;
       arguments: { entityType: string; recordId: string };
     };
     expect(approvedBody.status).toBe('approved');
+    // Without live SUPABASE_URL/SUPABASE_ANON_KEY in container, server honestly reports execution did not occur
+    expect(approvedBody.executed).toBe(false);
+    expect(approvedBody.executionStatus).toBe('failed');
+    expect(approvedBody.executionError).toBeTruthy();
     expect(approvedBody.toolName).toBe('delete_record');
     expect(approvedBody.arguments).toEqual({ entityType: 'task', recordId: 'task-123' });
 
@@ -201,7 +208,7 @@ describe('/api/ai/chat & /api/ai/confirm authentication and authorization', () =
   });
 
   it('forbids member role from approving delete_record even for their own proposal', async () => {
-    const memberDelete = issueConfirmationToken({
+    const memberDelete = await issueConfirmationToken({
       userId: MEMBER_ID,
       workspaceId: WS_A,
       toolName: 'delete_record',

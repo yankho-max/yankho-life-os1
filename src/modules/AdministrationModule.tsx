@@ -3,7 +3,7 @@ import { Download, Moon, Plus, RefreshCw, Sun, Trash2, Upload } from 'lucide-rea
 import { SUPPORTED_CURRENCIES } from '../lib/money.ts';
 import { MODULE_REGISTRY } from '../lib/modules.ts';
 import { useOS } from '../lib/store.tsx';
-import type { CurrencyCode } from '../types/os.ts';
+import type { CurrencyCode, ModuleSlug } from '../types/os.ts';
 import { PWAInstallButton } from '../components/PWAInstallButton.tsx';
 import {
   dangerBtnClass,
@@ -17,8 +17,10 @@ import {
 
 export function AdministrationModule({
   onOpenAuth,
+  onNavigate,
 }: {
   onOpenAuth: () => void;
+  onNavigate?: (slug: ModuleSlug) => void;
 }) {
   const {
     data,
@@ -221,6 +223,16 @@ export function AdministrationModule({
               <RefreshCw className={`w-3.5 h-3.5 ${syncReport.isSyncing ? 'animate-spin' : ''}`} />
               <span>Retry Sync ({pendingQueue.length})</span>
             </button>
+            {onNavigate && (
+              <>
+                <button type="button" onClick={() => onNavigate('james')} className={secondaryBtnClass}>
+                  Open James Core
+                </button>
+                <button type="button" onClick={() => onNavigate('integrations')} className={secondaryBtnClass}>
+                  Open Integrations
+                </button>
+              </>
+            )}
           </div>
         </Panel>
       </div>
@@ -229,7 +241,11 @@ export function AdministrationModule({
         <Panel title="Module Registry" subtitle="Toggle visibility for optional modules.">
           <ul className="divide-y divide-slate-200 dark:divide-slate-800">
             {MODULE_REGISTRY.map((mod) => {
-              const locked = mod.slug === 'command-centre' || mod.slug === 'administration';
+              const locked =
+                mod.slug === 'command-centre' ||
+                mod.slug === 'administration' ||
+                mod.slug === 'james' ||
+                mod.slug === 'integrations';
               const enabled = locked || data.settings.enabledModules.includes(mod.slug);
               return (
                 <li key={mod.slug} className="py-2.5 flex items-center justify-between gap-4">

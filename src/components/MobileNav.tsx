@@ -85,6 +85,8 @@ export function MobileNav({
                 (m) =>
                   m.slug === 'administration' ||
                   m.slug === 'command-centre' ||
+                  m.slug === 'james' ||
+                  m.slug === 'integrations' ||
                   enabledModules.includes(m.slug)
               ).map((mod) => {
                 const Icon = MODULE_ICONS[mod.slug];

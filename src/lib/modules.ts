@@ -107,6 +107,22 @@ export const MODULE_REGISTRY: ModuleDefinition[] = [
     isCore: true,
   },
   {
+    slug: 'james',
+    name: 'James Core',
+    shortName: 'James',
+    description: 'Identity, autonomy, long-term memory, approvals, runs, and context inspector.',
+    group: 'System',
+    isCore: true,
+  },
+  {
+    slug: 'integrations',
+    name: 'Integrations',
+    shortName: 'Apps',
+    description: 'External OAuth providers, read/write permissions, sync health, and audit log.',
+    group: 'System',
+    isCore: true,
+  },
+  {
     slug: 'administration',
     name: 'Administration',
     shortName: 'Admin',

@@ -5,7 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { resolveConfirmationToken } from './server/ai/confirmations.ts';
 import { getProviderAvailability, runOrchestratorTurn } from './server/ai/orchestrator.ts';
 import type { AgentRoleId, AIProviderId, ChatTurnRequest, ChatTurnResponse } from './server/ai/types.ts';
+import { createIntegrationsRouter, handleOAuthCallback } from './server/integrations/routes.ts';
+import { executeApprovedToolCall } from './server/james/executor.ts';
+import { createJamesRouter } from './server/james/routes.ts';
 import { verifySupabaseWorkspaceAuth, type RequestAuthenticator } from './server/security/auth.ts';
+import type { JamesRepository } from './server/james/store.ts';
+import type { IntegrationsStore } from './server/integrations/vault.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,14 +48,20 @@ export interface CreateAppOptions {
     req: ChatTurnRequest,
     principal: { userId: string; workspaceId: string; role: string }
   ) => Promise<ChatTurnResponse>;
+  jamesRepo?: JamesRepository;
+  integrationsStore?: IntegrationsStore;
+  executeTool?: typeof executeApprovedToolCall;
 }
 
 export function createApiApp(options: CreateAppOptions = {}) {
   const authenticate = options.authenticate ?? verifySupabaseWorkspaceAuth;
   const orchestrate = options.orchestrate ?? runOrchestratorTurn;
+  const executeTool = options.executeTool ?? executeApprovedToolCall;
 
   const app = express();
   app.disable('x-powered-by');
+  // Trust reverse proxy so Secure; SameSite=None cookies work properly behind HTTPS termination
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
   app.use((_req, res, next) => {
@@ -76,6 +87,20 @@ export function createApiApp(options: CreateAppOptions = {}) {
       hasAnonKey: Boolean(process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY),
       aiProviders: getProviderAvailability(),
     });
+  });
+
+  // James Core subsystem API
+  app.use('/api/james', createJamesRouter({ authenticate, repo: options.jamesRepo }));
+
+  // External Integrations Centre API
+  app.use(
+    '/api/integrations',
+    createIntegrationsRouter({ authenticate, store: options.integrationsStore })
+  );
+
+  // Shared OAuth 2.0 callback (both with and without trailing slash)
+  app.get(['/auth/callback', '/auth/callback/'], (req, res) => {
+    void handleOAuthCallback(req, res, options.integrationsStore);
   });
 
   app.post('/api/ai/chat', async (req, res) => {
@@ -151,7 +176,8 @@ export function createApiApp(options: CreateAppOptions = {}) {
     }
   });
 
-  // Server-enforced confirmation gate for sensitive / state-changing AI actions
+  // Server-enforced confirmation + real execution gate for sensitive / state-changing AI actions
+  // Clearly distinguishes Proposed -> Approved -> Executed / Failed
   app.post('/api/ai/confirm', async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : '';
@@ -174,27 +200,59 @@ export function createApiApp(options: CreateAppOptions = {}) {
       return;
     }
 
-    const resolved = resolveConfirmationToken({
-      confirmationId,
-      signature,
-      userId: auth.principal.userId,
-      workspaceId: auth.principal.workspaceId,
-      role: auth.principal.role,
-      decision,
-    });
+    const resolved = await resolveConfirmationToken(
+      {
+        confirmationId,
+        signature,
+        userId: auth.principal.userId,
+        workspaceId: auth.principal.workspaceId,
+        role: auth.principal.role,
+        decision,
+      },
+      options.jamesRepo
+    );
 
     if (!resolved.ok) {
       res.status(resolved.statusCode).json({ error: resolved.error });
       return;
     }
 
+    if (resolved.status === 'rejected') {
+      res.json({
+        status: 'rejected',
+        executed: false,
+        executionStatus: 'not_executed',
+        executionResult: null,
+        executionError: null,
+        confirmationId: resolved.confirmationId,
+        toolName: resolved.toolName,
+        arguments: resolved.arguments,
+        sensitivity: resolved.sensitivity,
+        resolvedAt: resolved.resolvedAt,
+        executedAt: null,
+      });
+      return;
+    }
+
+    const outcome = await executeTool({
+      record: resolved.record,
+      authorizationHeader: req.headers.authorization,
+      jamesRepo: options.jamesRepo,
+      integrationsStore: options.integrationsStore,
+    });
+
     res.json({
-      status: resolved.status,
+      status: 'approved',
+      executed: outcome.executed,
+      executionStatus: outcome.executionStatus,
+      executionResult: outcome.result,
+      executionError: outcome.error,
       confirmationId: resolved.confirmationId,
       toolName: resolved.toolName,
       arguments: resolved.arguments,
       sensitivity: resolved.sensitivity,
       resolvedAt: resolved.resolvedAt,
+      executedAt: outcome.executedAt,
     });
   });
 

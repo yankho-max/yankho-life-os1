@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { getJamesRepository, type JamesRepository } from '../james/store.ts';
+import type { PersistentConfirmationRecord } from '../james/types.ts';
 import type { ToolSensitivity } from './types.ts';
 
 const SIGNING_SECRET =
@@ -7,22 +9,6 @@ const SIGNING_SECRET =
     : crypto.randomBytes(32).toString('hex');
 
 const TTL_MS = 15 * 60 * 1000;
-
-export interface StoredConfirmation {
-  confirmationId: string;
-  userId: string;
-  workspaceId: string;
-  toolName: string;
-  arguments: Record<string, unknown>;
-  argumentsHash: string;
-  sensitivity: ToolSensitivity;
-  requiredRoles: string[];
-  expiresAtMs: number;
-  status: 'pending' | 'approved' | 'rejected';
-  signature: string;
-}
-
-const pendingStore = new Map<string, StoredConfirmation>();
 
 function hashCanonical(value: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(value ?? {})).digest('hex');
@@ -54,19 +40,23 @@ export function requiredRolesForTool(toolName: string): string[] {
   return ['owner', 'admin', 'member'];
 }
 
-export function issueConfirmationToken(input: {
-  userId: string;
-  workspaceId: string;
-  toolName: string;
-  arguments: Record<string, unknown>;
-  sensitivity: ToolSensitivity;
-  nowMs?: number;
-}): {
+export async function issueConfirmationToken(
+  input: {
+    userId: string;
+    workspaceId: string;
+    toolName: string;
+    arguments: Record<string, unknown>;
+    sensitivity: ToolSensitivity;
+    agentRunId?: string | null;
+    nowMs?: number;
+  },
+  repo: JamesRepository = getJamesRepository()
+): Promise<{
   confirmationId: string;
   signature: string;
   expiresAt: string;
   requiredRoles: string[];
-} {
+}> {
   const now = input.nowMs ?? Date.now();
   const confirmationId = crypto.randomUUID();
   const argumentsHash = hashCanonical(input.arguments);
@@ -81,26 +71,28 @@ export function issueConfirmationToken(input: {
     expiresAtMs,
   });
 
-  pendingStore.set(confirmationId, {
+  const record: PersistentConfirmationRecord = {
     confirmationId,
-    userId: input.userId,
     workspaceId: input.workspaceId,
+    userId: input.userId,
+    agentRunId: input.agentRunId ?? null,
     toolName: input.toolName,
     arguments: structuredClone(input.arguments),
     argumentsHash,
     sensitivity: input.sensitivity,
     requiredRoles,
-    expiresAtMs,
-    status: 'pending',
     signature,
-  });
+    status: 'pending',
+    executionStatus: 'not_executed',
+    executionResult: null,
+    executionError: null,
+    expiresAtMs,
+    resolvedAt: null,
+    executedAt: null,
+    createdAt: new Date(now).toISOString(),
+  };
 
-  // Clean up expired entries opportunistically
-  for (const [key, entry] of pendingStore.entries()) {
-    if (entry.expiresAtMs < now && entry.status === 'pending') {
-      pendingStore.delete(key);
-    }
-  }
+  await repo.saveConfirmation(record);
 
   return {
     confirmationId,
@@ -114,6 +106,7 @@ export type ConfirmationResolutionResult =
   | {
       ok: true;
       status: 'approved' | 'rejected';
+      record: PersistentConfirmationRecord;
       confirmationId: string;
       toolName: string;
       arguments: Record<string, unknown>;
@@ -126,17 +119,20 @@ export type ConfirmationResolutionResult =
       error: string;
     };
 
-export function resolveConfirmationToken(input: {
-  confirmationId: string;
-  signature: string;
-  userId: string;
-  workspaceId: string;
-  role: string;
-  decision: 'approve' | 'reject';
-  nowMs?: number;
-}): ConfirmationResolutionResult {
+export async function resolveConfirmationToken(
+  input: {
+    confirmationId: string;
+    signature: string;
+    userId: string;
+    workspaceId: string;
+    role: string;
+    decision: 'approve' | 'reject';
+    nowMs?: number;
+  },
+  repo: JamesRepository = getJamesRepository()
+): Promise<ConfirmationResolutionResult> {
   const now = input.nowMs ?? Date.now();
-  const entry = pendingStore.get(input.confirmationId);
+  const entry = await repo.getConfirmation(input.confirmationId);
   if (!entry) {
     return { ok: false, statusCode: 404, error: 'Confirmation token not found or expired.' };
   }
@@ -144,7 +140,7 @@ export function resolveConfirmationToken(input: {
     return { ok: false, statusCode: 409, error: `Confirmation token has already been ${entry.status}.` };
   }
   if (entry.expiresAtMs < now) {
-    pendingStore.delete(entry.confirmationId);
+    await repo.updateConfirmation(entry.confirmationId, { status: 'expired' });
     return { ok: false, statusCode: 410, error: 'Confirmation token has expired.' };
   }
   if (entry.userId !== input.userId || entry.workspaceId !== input.workspaceId) {
@@ -174,16 +170,21 @@ export function resolveConfirmationToken(input: {
     };
   }
 
-  entry.status = input.decision === 'approve' ? 'approved' : 'rejected';
+  const nextStatus = input.decision === 'approve' ? 'approved' : 'rejected';
   const resolvedAt = new Date(now).toISOString();
+  const updated = (await repo.updateConfirmation(entry.confirmationId, {
+    status: nextStatus,
+    resolvedAt,
+  })) ?? { ...entry, status: nextStatus, resolvedAt };
 
   return {
     ok: true,
-    status: entry.status,
-    confirmationId: entry.confirmationId,
-    toolName: entry.toolName,
-    arguments: structuredClone(entry.arguments),
-    sensitivity: entry.sensitivity,
+    status: nextStatus,
+    record: updated,
+    confirmationId: updated.confirmationId,
+    toolName: updated.toolName,
+    arguments: structuredClone(updated.arguments),
+    sensitivity: updated.sensitivity,
     resolvedAt,
   };
 }
