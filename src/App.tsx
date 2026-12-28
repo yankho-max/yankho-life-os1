@@ -27,7 +27,7 @@ import { IntegrationsModule } from './modules/IntegrationsModule.tsx';
 import { AdministrationModule } from './modules/AdministrationModule.tsx';
 
 function WorkspaceShell() {
-  const { data, isLoaded, syncStatus, updateSettings } = useOS();
+  const { data, isLoaded, syncStatus, syncReport, updateSettings } = useOS();
   const [activeModule, setActiveModule] = useState<ModuleSlug>('command-centre');
   const [aiOpen, setAiOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
@@ -115,9 +115,20 @@ function WorkspaceShell() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 mr-2 capitalize whitespace-nowrap">
-              {syncStatus === 'local' ? 'Local storage' : syncStatus}
-            </span>
+            {syncStatus === 'error' || syncReport.authError ? (
+              <button
+                type="button"
+                onClick={() => setActiveModule('administration')}
+                title={syncReport.authError || syncReport.lastErrors[0] || 'Synchronization failed'}
+                className="inline-flex items-center gap-1.5 rounded-md border border-red-300 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 cursor-pointer whitespace-nowrap"
+              >
+                <span>Sync error ({Math.max(1, syncReport.lastErrors.length)})</span>
+              </button>
+            ) : (
+              <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 mr-2 capitalize whitespace-nowrap">
+                {syncStatus === 'local' ? 'Local storage' : syncStatus}
+              </span>
+            )}
             <button
               type="button"
               onClick={() => updateSettings({ theme: data.settings.theme === 'dark' ? 'light' : 'dark' })}

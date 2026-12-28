@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   addInterruptionToRecord,
+  advancePomodoroPhase,
   buildActivityHeatmap,
   buildTimeAllocation,
   completeActivityRecord,
@@ -13,15 +14,19 @@ import {
   correctActivityRecord,
   createActivityRecord,
   detectMissingOrInconsistentLogs,
+  fromLocalDateTimeInput,
+  getNotificationCapabilities,
   hasActiveDuplicate,
   isCountdownExpired,
   parseNaturalLanguageActivity,
   pauseActivityRecord,
   resetCountdownRecord,
   resumeActivityRecord,
+  shouldFireReminder,
   splitDurationByLocalDay,
+  toLocalDateTimeInput,
 } from '../src/lib/activityEngine.ts';
-import { fetchActivityPage } from '../src/lib/supabaseSync.ts';
+import { fetchActivityPage, fetchActivityRevisionsPage } from '../src/lib/supabaseSync.ts';
 import type { Course, WellnessCheckin } from '../src/types/os.ts';
 
 const WS = '11111111-1111-4111-8111-111111111111';
@@ -136,6 +141,152 @@ describe('Universal timestamp-based timer engine', () => {
     expect(revision.reason).toBe('Stopped timer late');
     expect((revision.previousSnapshot as { durationSeconds: number }).durationSeconds).toBe(12 * 3600);
     expect((revision.nextSnapshot as { durationSeconds: number }).durationSeconds).toBe(8 * 3600);
+  });
+
+  it('recovers elapsed time across simulated device restart using persisted timestamps only', () => {
+    const tStart = '2026-12-27T20:00:00.000Z';
+    const tPause = '2026-12-27T21:00:00.000Z'; // 1h active
+    const tResume = '2026-12-27T21:30:00.000Z'; // 30m paused
+    const tAfterRestart = '2026-12-28T06:00:00.000Z'; // +8h30m active = 9h30m active total
+
+    let rec = createActivityRecord(
+      { workspaceId: WS, userId: UID, activityType: 'sleep', title: 'Overnight' },
+      tStart
+    );
+    rec = pauseActivityRecord(rec, tPause);
+    rec = resumeActivityRecord(rec, tResume);
+
+    // Cold persistence boundary (simulates full device reboot / browser process termination)
+    const persisted = JSON.parse(JSON.stringify(rec));
+    expect(computeActiveSeconds(persisted, Date.parse(tAfterRestart))).toBe((9 * 60 + 30) * 60);
+    expect(computePausedSeconds(persisted, Date.parse(tAfterRestart))).toBe(30 * 60);
+  });
+
+  it('transitions Pomodoro phases cleanly: work -> break -> work -> long_break on 4th cycle', () => {
+    const prefs = {
+      pomodoroWorkMinutes: 25,
+      pomodoroBreakMinutes: 5,
+      pomodoroLongBreakMinutes: 15,
+    };
+
+    let current = createActivityRecord(
+      {
+        workspaceId: WS,
+        userId: UID,
+        activityType: 'study',
+        title: 'Algorithms',
+        captureMethod: 'pomodoro',
+        metadata: {
+          timerMode: 'pomodoro',
+          pomodoroPhase: 'work',
+          pomodoroCycle: 1,
+          targetDurationSeconds: 25 * 60,
+        },
+      },
+      '2026-12-28T08:00:00.000Z'
+    );
+
+    const step1 = advancePomodoroPhase(current, prefs, '2026-12-28T08:25:00.000Z');
+    expect(step1.completed.status).toBe('completed');
+    expect(step1.completed.durationSeconds).toBe(25 * 60);
+    expect(step1.nextPhase).toBe('break');
+    expect(step1.next.activityType).toBe('break');
+    expect(step1.next.metadata.pomodoroCycle).toBe(1);
+    expect(step1.next.metadata.targetDurationSeconds).toBe(5 * 60);
+
+    const step2 = advancePomodoroPhase(step1.next, prefs, '2026-12-28T08:30:00.000Z');
+    expect(step2.nextPhase).toBe('work');
+    expect(step2.next.metadata.pomodoroCycle).toBe(2);
+    expect(step2.next.metadata.targetDurationSeconds).toBe(25 * 60);
+
+    // Cycle 4 work -> long_break
+    const cycle4 = createActivityRecord(
+      {
+        workspaceId: WS,
+        userId: UID,
+        activityType: 'focus',
+        title: 'Deep focus',
+        captureMethod: 'pomodoro',
+        metadata: {
+          timerMode: 'pomodoro',
+          pomodoroPhase: 'work',
+          pomodoroCycle: 4,
+          targetDurationSeconds: 25 * 60,
+        },
+      },
+      '2026-12-28T10:00:00.000Z'
+    );
+    const step4 = advancePomodoroPhase(cycle4, prefs, '2026-12-28T10:25:00.000Z');
+    expect(step4.nextPhase).toBe('long_break');
+    expect(step4.next.metadata.targetDurationSeconds).toBe(15 * 60);
+  });
+
+  it('splits short midnight-crossing intervals exactly to the second in non-UTC timezones', () => {
+    // Africa/Blantyre is UTC+2 (no DST): 2026-12-27T21:55:00Z = 23:55 local, 22:05:00Z = 00:05 next day
+    const rec = createActivityRecord({
+      workspaceId: WS,
+      userId: UID,
+      activityType: 'study',
+      startedAt: '2026-12-27T21:55:00.000Z',
+      endedAt: '2026-12-27T22:05:00.000Z',
+      status: 'completed',
+    });
+    const slices = splitDurationByLocalDay(rec, 'Africa/Blantyre');
+    expect(slices).toEqual([
+      { date: '2026-12-27', seconds: 300 },
+      { date: '2026-12-28', seconds: 300 },
+    ]);
+  });
+
+  it('round-trips datetime-local values accurately when device timezone differs from user timezone (including DST)', () => {
+    // Africa/Blantyre (UTC+2)
+    const utcIso = '2026-12-27T21:30:00.000Z';
+    const wallBlantyre = toLocalDateTimeInput(utcIso, 'Africa/Blantyre');
+    expect(wallBlantyre).toBe('2026-12-27T23:30');
+    expect(fromLocalDateTimeInput(wallBlantyre, 'Africa/Blantyre')).toBe(utcIso);
+
+    // America/New_York during EDT (UTC-4) vs EST (UTC-5)
+    const edtUtc = '2026-07-15T18:00:00.000Z';
+    const wallEdt = toLocalDateTimeInput(edtUtc, 'America/New_York');
+    expect(wallEdt).toBe('2026-07-15T14:00');
+    expect(fromLocalDateTimeInput(wallEdt, 'America/New_York')).toBe(edtUtc);
+
+    const estUtc = '2026-12-15T18:00:00.000Z';
+    const wallEst = toLocalDateTimeInput(estUtc, 'America/New_York');
+    expect(wallEst).toBe('2026-12-15T13:00');
+    expect(fromLocalDateTimeInput(wallEst, 'America/New_York')).toBe(estUtc);
+
+    // Asia/Tokyo (UTC+9)
+    const jstUtc = '2026-12-27T16:15:00.000Z';
+    const wallJst = toLocalDateTimeInput(jstUtc, 'Asia/Tokyo');
+    expect(wallJst).toBe('2026-12-28T01:15');
+    expect(fromLocalDateTimeInput(wallJst, 'Asia/Tokyo')).toBe(jstUtc);
+  });
+
+  it('evaluates optional reminders once and reports honest notification capabilities', () => {
+    const rec = createActivityRecord(
+      {
+        workspaceId: WS,
+        userId: UID,
+        activityType: 'focus',
+        captureMethod: 'countdown',
+        metadata: { timerMode: 'countdown', targetDurationSeconds: 1800, reminderOffsetSeconds: 300 },
+      },
+      '2026-12-28T08:00:00.000Z'
+    );
+    expect(shouldFireReminder(rec, 300, Date.parse('2026-12-28T08:20:00.000Z'))).toBe(false);
+    expect(shouldFireReminder(rec, 300, Date.parse('2026-12-28T08:26:00.000Z'))).toBe(true);
+    expect(
+      shouldFireReminder(
+        { ...rec, metadata: { ...rec.metadata, reminderTriggeredAt: '2026-12-28T08:26:00.000Z' } },
+        300,
+        Date.parse('2026-12-28T08:27:00.000Z')
+      )
+    ).toBe(false);
+
+    const caps = getNotificationCapabilities();
+    expect(caps.backgroundPushSupported).toBe(false);
+    expect(caps.summary.length).toBeGreaterThan(20);
   });
 });
 
@@ -303,10 +454,33 @@ describe('Sleep, study, analytics, and natural-language parsing', () => {
       schema: () => ({ from: () => chain }),
     } as unknown as SupabaseClient;
 
-    const page = await fetchActivityPage({ client, workspaceId: WS, limit: 2, offset: 0 });
+    const page = await fetchActivityPage({ client, workspaceId: WS, userId: UID, limit: 2, offset: 0 });
     expect(capturedRange).toEqual([[0, 2]]); // Fetches limit+1 to detect hasMore
     expect(page.rows).toHaveLength(2);
     expect(page.hasMore).toBe(true);
     expect(page.error).toBeNull();
+
+    const revRows = [
+      {
+        id: '00000000-0000-4000-8000-000000000099',
+        workspace_id: WS,
+        activity_id: '00000000-0000-4000-8000-000000000001',
+        edited_by: UID,
+        reason: 'Adjusted wake-up',
+        previous_snapshot: { durationSeconds: 3600 },
+        next_snapshot: { durationSeconds: 1800 },
+        created_at: '2026-12-28T01:00:00.000Z',
+      },
+    ];
+    const revChain: Record<string, unknown> = {};
+    revChain.select = () => revChain;
+    revChain.eq = () => revChain;
+    revChain.order = () => revChain;
+    revChain.range = () => Promise.resolve({ data: revRows, error: null });
+    const revClient = { schema: () => ({ from: () => revChain }) } as unknown as SupabaseClient;
+    const revPage = await fetchActivityRevisionsPage({ client: revClient, workspaceId: WS, userId: UID, limit: 10, offset: 0 });
+    expect(revPage.error).toBeNull();
+    expect(revPage.rows).toHaveLength(1);
+    expect(revPage.rows[0].reason).toBe('Adjusted wake-up');
   });
 });

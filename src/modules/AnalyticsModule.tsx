@@ -28,6 +28,8 @@ import {
   formatDurationShort,
   SOURCE_CLASS_LABELS,
 } from '../lib/activityEngine.ts';
+import { getSupabaseClient } from '../lib/supabase.ts';
+import { fetchActivityPage } from '../lib/supabaseSync.ts';
 import { formatMinor, getMinorFactor } from '../lib/money.ts';
 import { useOS } from '../lib/store.tsx';
 import type { ActivityRecord, ActivityType } from '../types/os.ts';
@@ -43,7 +45,7 @@ import {
 const PAGE_SIZE = 15;
 
 export function AnalyticsModule() {
-  const { data } = useOS();
+  const { data, user, mergeRemoteActivities } = useOS();
   const currency = data.settings.defaultCurrency;
   const factor = getMinorFactor(currency);
   const tz = data.activityPreferences.timezone;
@@ -52,6 +54,9 @@ export function AnalyticsModule() {
   const [typeFilter, setTypeFilter] = useState<ActivityType | 'all'>('all');
   const [page, setPage] = useState(0);
   const [editingRecord, setEditingRecord] = useState<ActivityRecord | null>(null);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [cloudHasMore, setCloudHasMore] = useState(true);
 
   const last7 = getLastNDates(7);
   const habitSeries = last7.map((d) => ({
@@ -102,6 +107,28 @@ export function AnalyticsModule() {
   const totalPages = Math.max(1, Math.ceil(filteredActivities.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages - 1);
   const pageRows = filteredActivities.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
+  const loadOlderFromCloud = async () => {
+    const client = getSupabaseClient();
+    if (!client || !user) return;
+    setCloudLoading(true);
+    setCloudError(null);
+    const res = await fetchActivityPage({
+      client,
+      workspaceId: data.settings.workspaceId,
+      userId: user.id,
+      activityType: typeFilter === 'all' ? undefined : typeFilter,
+      offset: filteredActivities.length,
+      limit: PAGE_SIZE,
+    });
+    setCloudLoading(false);
+    if (res.error) {
+      setCloudError(res.error);
+      return;
+    }
+    mergeRemoteActivities(res.rows);
+    setCloudHasMore(res.hasMore);
+  };
 
   return (
     <div className="space-y-6">
@@ -382,6 +409,23 @@ export function AnalyticsModule() {
                   className={`${secondaryBtnClass} disabled:opacity-40`}
                 >
                   Next
+                </button>
+              </div>
+            )}
+            {user && cloudHasMore && (
+              <div className="flex items-center justify-end gap-3 pt-1">
+                {cloudError && (
+                  <span className="text-xs text-red-600 dark:text-red-400">
+                    Cloud load failed: {cloudError}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={cloudLoading}
+                  onClick={loadOlderFromCloud}
+                  className={`${secondaryBtnClass} text-xs disabled:opacity-40`}
+                >
+                  {cloudLoading ? 'Loading…' : 'Load older from cloud'}
                 </button>
               </div>
             )}

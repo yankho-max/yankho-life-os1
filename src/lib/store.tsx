@@ -18,6 +18,7 @@ import {
 import { createQueueItem, enqueueDeduplicated } from './sync.ts';
 import {
   addInterruptionToRecord,
+  advancePomodoroPhase,
   completeActivityRecord,
   correctActivityRecord,
   createActivityRecord,
@@ -141,6 +142,9 @@ interface OSContextValue {
   ) => void;
   updateActivityPreferences: (patch: Partial<ActivityPreferences>) => void;
   markActivityAlertTriggered: (id: string, triggeredAtIso: string) => void;
+  markActivityReminderTriggered: (id: string, triggeredAtIso: string) => void;
+  advancePomodoroSession: (id: string) => { nextPhase: 'work' | 'break' | 'long_break'; next: ActivityRecord } | null;
+  mergeRemoteActivities: (rows: ActivityRecord[]) => void;
 }
 
 const OSContext = createContext<OSContextValue | null>(null);
@@ -332,6 +336,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
         const pullResult = await pullAuthenticatedWorkspace({
           client,
           workspaceId: membership.workspaceId,
+          userId: activeUser.id,
           localData: baseForPull,
           pendingQueue: queueAfterPush,
         });
@@ -420,6 +425,13 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', filter: `workspace_id=eq.${data.settings.workspaceId}` },
+        () => {
+          void syncAuthenticatedUserWorkspace(user);
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'activity', table: 'records', filter: `workspace_id=eq.${data.settings.workspaceId}` },
         () => {
           void syncAuthenticatedUserWorkspace(user);
         }
@@ -809,30 +821,138 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
   const updateActivityPreferences = useCallback(
     (patch: Partial<ActivityPreferences>) => {
       const now = new Date().toISOString();
-      setData((current) => ({
-        ...current,
-        activityPreferences: {
+      setData((current) => {
+        const nextPrefs: ActivityPreferences = {
           ...current.activityPreferences,
           ...patch,
           updatedAt: now,
-        },
-      }));
+        };
+        const queueItem = createQueueItem({
+          table: 'activity_preferences',
+          entityId: `${current.settings.workspaceId}:${userRef.current?.id ?? 'local'}`,
+          operation: 'upsert',
+          payload: nextPrefs,
+          localUpdatedAt: now,
+        });
+        return {
+          ...current,
+          activityPreferences: nextPrefs,
+          syncQueue: enqueueDeduplicated(current.syncQueue, queueItem),
+        };
+      });
     },
     []
   );
 
   const markActivityAlertTriggered = useCallback((id: string, triggeredAtIso: string) => {
-    setData((current) => ({
-      ...current,
-      activities: current.activities.map((a) =>
-        a.id === id
-          ? {
-              ...a,
-              metadata: { ...a.metadata, alertTriggeredAt: triggeredAtIso },
-            }
-          : a
-      ),
-    }));
+    setData((current) => {
+      const existing = current.activities.find((a) => a.id === id);
+      if (!existing || existing.metadata.alertTriggeredAt === triggeredAtIso) {
+        return current;
+      }
+      const updated: ActivityRecord = {
+        ...existing,
+        metadata: { ...existing.metadata, alertTriggeredAt: triggeredAtIso },
+        updatedAt: triggeredAtIso,
+      };
+      const queueItem = createQueueItem({
+        table: 'activities',
+        entityId: updated.id,
+        operation: 'upsert',
+        payload: updated,
+        localUpdatedAt: triggeredAtIso,
+      });
+      return {
+        ...current,
+        activities: current.activities.map((a) => (a.id === id ? updated : a)),
+        syncQueue: enqueueDeduplicated(current.syncQueue, queueItem),
+      };
+    });
+  }, []);
+
+  const markActivityReminderTriggered = useCallback((id: string, triggeredAtIso: string) => {
+    setData((current) => {
+      const existing = current.activities.find((a) => a.id === id);
+      if (!existing || existing.metadata.reminderTriggeredAt === triggeredAtIso) {
+        return current;
+      }
+      const updated: ActivityRecord = {
+        ...existing,
+        metadata: { ...existing.metadata, reminderTriggeredAt: triggeredAtIso },
+        updatedAt: triggeredAtIso,
+      };
+      const queueItem = createQueueItem({
+        table: 'activities',
+        entityId: updated.id,
+        operation: 'upsert',
+        payload: updated,
+        localUpdatedAt: triggeredAtIso,
+      });
+      return {
+        ...current,
+        activities: current.activities.map((a) => (a.id === id ? updated : a)),
+        syncQueue: enqueueDeduplicated(current.syncQueue, queueItem),
+      };
+    });
+  }, []);
+
+  const advancePomodoroSession = useCallback(
+    (id: string) => {
+      const current = dataRef.current;
+      const existing = current.activities.find((a) => a.id === id);
+      if (!existing || existing.metadata.timerMode !== 'pomodoro') return null;
+      const now = new Date().toISOString();
+      const { completed, next, nextPhase } = advancePomodoroPhase(
+        existing,
+        current.activityPreferences,
+        now
+      );
+      setData((prev) => {
+        const nextList = [next, ...prev.activities.map((a) => (a.id === id ? completed : a))];
+        const qDone = createQueueItem({
+          table: 'activities',
+          entityId: completed.id,
+          operation: 'upsert',
+          payload: completed,
+          localUpdatedAt: now,
+        });
+        const qNext = createQueueItem({
+          table: 'activities',
+          entityId: next.id,
+          operation: 'upsert',
+          payload: next,
+          localUpdatedAt: now,
+        });
+        return {
+          ...prev,
+          activities: nextList,
+          syncQueue: enqueueDeduplicated(enqueueDeduplicated(prev.syncQueue, qDone), qNext),
+          auditEvents: appendAudit(
+            prev.auditEvents,
+            'create',
+            'activities',
+            next.id,
+            `Pomodoro transition -> ${nextPhase.replace('_', ' ')}: ${next.title}`,
+            prev.settings
+          ),
+        };
+      });
+      return { nextPhase, next };
+    },
+    [appendAudit]
+  );
+
+  const mergeRemoteActivities = useCallback((rows: ActivityRecord[]) => {
+    if (rows.length === 0) return;
+    setData((current) => {
+      const map = new Map<string, ActivityRecord>();
+      for (const existing of current.activities) map.set(existing.id, existing);
+      for (const row of rows) {
+        if (!map.has(row.id)) map.set(row.id, row);
+      }
+      const merged = Array.from(map.values()).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+      return { ...current, activities: merged };
+    });
   }, []);
 
   const loadSampleData = useCallback(() => {
@@ -1018,8 +1138,8 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
     const reconnected = !prevOnlineRef.current && isOnline;
     prevOnlineRef.current = isOnline;
     if (!isOnline || !user || syncingRef.current) return;
-    if (reconnected && data.syncQueue.some((q) => q.status === 'pending' || q.status === 'retrying')) {
-      void retrySyncQueue();
+    if (reconnected) {
+      void syncAuthenticatedUserWorkspace(user);
     } else if (pendingCountForFlush > 0) {
       const timer = setTimeout(() => {
         if (!syncingRef.current) {
@@ -1028,7 +1148,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       }, 600);
       return () => clearTimeout(timer);
     }
-  }, [isOnline, user, pendingCountForFlush, data.syncQueue, retrySyncQueue]);
+  }, [isOnline, user, pendingCountForFlush, syncAuthenticatedUserWorkspace, retrySyncQueue]);
 
   const getAccessToken = useCallback(() => {
     return session?.access_token ?? null;
@@ -1123,6 +1243,9 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       correctActivitySession,
       updateActivityPreferences,
       markActivityAlertTriggered,
+      markActivityReminderTriggered,
+      advancePomodoroSession,
+      mergeRemoteActivities,
     }),
     [
       data,
@@ -1160,6 +1283,9 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       correctActivitySession,
       updateActivityPreferences,
       markActivityAlertTriggered,
+      markActivityReminderTriggered,
+      advancePomodoroSession,
+      mergeRemoteActivities,
     ]
   );
 

@@ -34,8 +34,8 @@ export function ActivityCorrectionModal({
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    const startIso = fromLocalDateTimeInput(startVal);
-    const endIso = fromLocalDateTimeInput(endVal);
+    const startIso = fromLocalDateTimeInput(startVal, tz);
+    const endIso = fromLocalDateTimeInput(endVal, tz);
     if (!startIso || !endIso || Date.parse(endIso) < Date.parse(startIso)) {
       setErrorMsg('End timestamp must be after start timestamp.');
       return;

@@ -141,10 +141,67 @@ export function toLocalDateTimeInput(iso: string | null | undefined, timezone?: 
   }
 }
 
-export function fromLocalDateTimeInput(value: string): string | null {
+function getTimezoneOffsetMs(utcMs: number, timezone: string): number {
+  const date = new Date(utcMs);
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const rawHour = get('hour');
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), hour, get('minute'), get('second'));
+  return asUtc - utcMs;
+}
+
+/**
+ * Converts a `YYYY-MM-DDTHH:mm` (or `YYYY-MM-DDTHH:mm:ss`) wall-clock string
+ * in the specified IANA timezone to an exact UTC ISO string.
+ * Falls back to device local timezone when `timezone` is omitted.
+ */
+export function fromLocalDateTimeInput(value: string, timezone?: string): string | null {
   if (!value) return null;
-  const parsed = new Date(value);
-  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  // If the string already carries an explicit timezone offset or trailing Z, parse directly.
+  if (/(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed)) {
+    const parsed = new Date(trimmed);
+    return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
+  }
+
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m || !timezone) {
+    const parsed = new Date(trimmed);
+    return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
+  }
+
+  const [, y, mo, d, h, mi, sec = '0'] = m;
+  const wallUtcMs = Date.UTC(
+    Number(y),
+    Number(mo) - 1,
+    Number(d),
+    Number(h),
+    Number(mi),
+    Number(sec)
+  );
+  try {
+    // Two-pass resolution handles DST transitions accurately.
+    const offset1 = getTimezoneOffsetMs(wallUtcMs, timezone);
+    const candidate = wallUtcMs - offset1;
+    const offset2 = getTimezoneOffsetMs(candidate, timezone);
+    const resolved = wallUtcMs - offset2;
+    return Number.isFinite(resolved) ? new Date(resolved).toISOString() : null;
+  } catch {
+    const parsed = new Date(trimmed);
+    return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
+  }
 }
 
 export function computePausedSeconds(
@@ -237,19 +294,50 @@ export function splitDurationByLocalDay(
   const activeSeconds = computeActiveSeconds(record, nowMs);
   const activeRatio = totalWall > 0 ? Math.min(1, (activeSeconds * 1000) / totalWall) : 1;
 
-  const byDay = new Map<string, number>();
-  // Step cleanly in <= 15-minute slices (exact boundary splitting not costly for personal logs <= 7 days)
   const MAX_SPAN_MS = 7 * 24 * 3600 * 1000;
   const clampedEnd = Math.min(endMs, startMs + MAX_SPAN_MS);
-  const stepMs = 15 * 60 * 1000;
+  const startDay = localDateKeyInTimezone(new Date(startMs).toISOString(), timezone);
+  const endDay = localDateKeyInTimezone(new Date(clampedEnd - 1).toISOString(), timezone);
+
+  // Fast path: entire session falls inside a single local calendar day
+  if (startDay === endDay) {
+    const sec = Math.round(((clampedEnd - startMs) / 1000) * activeRatio);
+    return sec > 0 ? [{ date: startDay, seconds: sec }] : [];
+  }
+
+  const byDay = new Map<string, number>();
   let cursor = startMs;
   while (cursor < clampedEnd) {
-    const next = Math.min(clampedEnd, cursor + stepMs);
-    const midIso = new Date(cursor + (next - cursor) / 2).toISOString();
-    const dayKey = localDateKeyInTimezone(midIso, timezone);
-    const sliceSec = ((next - cursor) / 1000) * activeRatio;
-    byDay.set(dayKey, (byDay.get(dayKey) ?? 0) + sliceSec);
-    cursor = next;
+    const curDay = localDateKeyInTimezone(new Date(cursor).toISOString(), timezone);
+    const endCheckDay = localDateKeyInTimezone(new Date(clampedEnd - 1).toISOString(), timezone);
+    if (curDay === endCheckDay) {
+      const sliceSec = ((clampedEnd - cursor) / 1000) * activeRatio;
+      byDay.set(curDay, (byDay.get(curDay) ?? 0) + sliceSec);
+      break;
+    }
+    // Step forward to find a timestamp in the next local day, then binary-search exact boundary
+    let lo = cursor;
+    let hi = Math.min(clampedEnd, cursor + 36 * 3600 * 1000);
+    const step = 3600 * 1000;
+    let probe = Math.min(clampedEnd, cursor + step);
+    while (probe < clampedEnd && localDateKeyInTimezone(new Date(probe).toISOString(), timezone) === curDay) {
+      lo = probe;
+      probe = Math.min(clampedEnd, probe + step);
+    }
+    hi = probe;
+    // Binary search down to 1-second resolution
+    while (hi - lo > 1000) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (localDateKeyInTimezone(new Date(mid).toISOString(), timezone) === curDay) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    const boundary = hi;
+    const sliceSec = ((boundary - cursor) / 1000) * activeRatio;
+    byDay.set(curDay, (byDay.get(curDay) ?? 0) + sliceSec);
+    cursor = boundary;
   }
 
   return Array.from(byDay.entries())
@@ -456,6 +544,83 @@ export function resetCountdownRecord(
     },
     updatedAt: nowIso,
   };
+}
+
+/**
+ * Transitions a Pomodoro session to the next phase (work -> break -> work -> ... -> long_break
+ * after every 4th work cycle), completing the finished phase cleanly using persisted timestamps.
+ */
+export function advancePomodoroPhase(
+  record: ActivityRecord,
+  preferences: Pick<
+    ActivityPreferences,
+    'pomodoroWorkMinutes' | 'pomodoroBreakMinutes' | 'pomodoroLongBreakMinutes'
+  >,
+  nowIso = new Date().toISOString()
+): { completed: ActivityRecord; next: ActivityRecord; nextPhase: 'work' | 'break' | 'long_break' } {
+  const workMin = record.metadata.pomodoroWorkMinutes ?? preferences.pomodoroWorkMinutes ?? 25;
+  const breakMin = record.metadata.pomodoroBreakMinutes ?? preferences.pomodoroBreakMinutes ?? 5;
+  const longBreakMin =
+    record.metadata.pomodoroLongBreakMinutes ?? preferences.pomodoroLongBreakMinutes ?? 15;
+
+  const currentPhase = record.metadata.pomodoroPhase ?? 'work';
+  const currentCycle = Math.max(1, Number(record.metadata.pomodoroCycle) || 1);
+
+  let nextPhase: 'work' | 'break' | 'long_break';
+  let nextCycle = currentCycle;
+  let nextDurationMin: number;
+  let nextType: ActivityType;
+
+  if (currentPhase === 'work') {
+    const isLongBreak = currentCycle % 4 === 0;
+    nextPhase = isLongBreak ? 'long_break' : 'break';
+    nextDurationMin = isLongBreak ? longBreakMin : breakMin;
+    nextType = 'break';
+  } else {
+    nextPhase = 'work';
+    nextCycle = currentCycle + 1;
+    nextDurationMin = workMin;
+    nextType = record.activityType === 'break' ? 'focus' : record.activityType;
+  }
+
+  const completed = completeActivityRecord(record, undefined, nowIso);
+  const baseTitle = record.title.replace(/\s*·\s*(Break|Long break|Work)\s*$/i, '').trim() || 'Pomodoro';
+  const nextTitle =
+    nextPhase === 'work'
+      ? baseTitle
+      : nextPhase === 'long_break'
+      ? `${baseTitle} · Long break`
+      : `${baseTitle} · Break`;
+
+  const next = createActivityRecord(
+    {
+      workspaceId: record.workspaceId,
+      userId: record.userId,
+      activityType: nextType,
+      title: nextTitle,
+      contextModule: record.contextModule,
+      contextRefId: record.contextRefId,
+      captureMethod: 'pomodoro',
+      sourceClass: 'timer_derived',
+      metadata: {
+        timerMode: 'pomodoro',
+        pomodoroPhase: nextPhase,
+        pomodoroCycle: nextCycle,
+        pomodoroWorkMinutes: workMin,
+        pomodoroBreakMinutes: breakMin,
+        pomodoroLongBreakMinutes: longBreakMin,
+        targetDurationSeconds: Math.max(60, Math.round(nextDurationMin * 60)),
+        plannedMinutes: nextDurationMin,
+        courseId: record.metadata.courseId ?? null,
+        courseCode: record.metadata.courseCode ?? null,
+        topic: record.metadata.topic,
+        alertTriggeredAt: null,
+      },
+    },
+    nowIso
+  );
+
+  return { completed, next, nextPhase };
 }
 
 export function addInterruptionToRecord(
@@ -1132,12 +1297,71 @@ export function parseNaturalLanguageActivity(
   };
 }
 
-// ── Optional Browser Timer Alerts (Audio chime, Vibrate, Notification API) ───
+// ── Honest Browser/PWA Timer Alerts & Reminder Evaluation ────────────────────
+
+export interface NotificationCapabilities {
+  notificationApi: boolean;
+  permission: NotificationPermission | 'unsupported';
+  serviceWorkerSupported: boolean;
+  backgroundPushSupported: boolean;
+  summary: string;
+}
+
+/**
+ * Honestly reports what this browser/device can deliver right now.
+ * Never claims guaranteed OS-level alerts when the app/tab is closed without a Web Push server.
+ */
+export function getNotificationCapabilities(): NotificationCapabilities {
+  const notificationApi = typeof Notification !== 'undefined';
+  const permission: NotificationPermission | 'unsupported' = notificationApi
+    ? Notification.permission
+    : 'unsupported';
+  const serviceWorkerSupported =
+    typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+
+  let summary = '';
+  if (!notificationApi) {
+    summary =
+      'Browser notifications are unavailable here. Expired timers still trigger on-screen alerts when you reopen the app.';
+  } else if (permission === 'denied') {
+    summary =
+      'Notifications are blocked by browser settings. In-app alerts and timestamp recovery still work when open.';
+  } else if (permission === 'default') {
+    summary =
+      'Allow notifications for open-tab and Service Worker alerts. OS-killed background pushes are not supported without a push server.';
+  } else if (serviceWorkerSupported) {
+    summary =
+      'Alerts work while the app is open or via the active Service Worker. Guaranteed alerts when the OS closes the app require Web Push (not configured).';
+  } else {
+    summary =
+      'In-page notifications enabled while this tab stays open. Closed-tab background alerts are not guaranteed.';
+  }
+
+  return {
+    notificationApi,
+    permission,
+    serviceWorkerSupported,
+    backgroundPushSupported: false,
+    summary,
+  };
+}
+
+export function shouldFireReminder(
+  record: ActivityRecord,
+  reminderOffsetSeconds: number,
+  nowMs = Date.now()
+): boolean {
+  if (record.status !== 'active' || reminderOffsetSeconds <= 0) return false;
+  if (record.metadata.reminderTriggeredAt) return false;
+  const remaining = computeRemainingSeconds(record, nowMs);
+  if (remaining === null) return false;
+  return remaining > 0 && remaining <= reminderOffsetSeconds;
+}
 
 export function triggerTimerAlert(
   title: string,
   body: string,
-  options: { alertsEnabled: boolean; soundEnabled: boolean }
+  options: { alertsEnabled: boolean; soundEnabled: boolean; tag?: string }
 ): void {
   if (!options.alertsEnabled && !options.soundEnabled) return;
 
@@ -1177,8 +1401,32 @@ export function triggerTimerAlert(
     typeof Notification !== 'undefined' &&
     Notification.permission === 'granted'
   ) {
+    // Prefer ServiceWorkerRegistration.showNotification (supported on mobile PWAs where `new Notification` throws)
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.ready
+        .then((reg) => {
+          if (typeof reg.showNotification === 'function') {
+            return reg.showNotification(title, {
+              body,
+              tag: options.tag ?? 'yankho-timer-alert',
+              icon: '/pwa-192x192.png',
+              badge: '/pwa-192x192.png',
+            });
+          }
+          new Notification(title, { body, tag: options.tag });
+        })
+        .catch(() => {
+          try {
+            new Notification(title, { body, tag: options.tag });
+          } catch {
+            // Ignore restricted iframe notification contexts
+          }
+        });
+      return;
+    }
+
     try {
-      new Notification(title, { body });
+      new Notification(title, { body, tag: options.tag });
     } catch {
       // Ignore restricted iframe notification contexts
     }

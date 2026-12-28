@@ -130,8 +130,8 @@ export function QuickCaptureModal({ onClose }: { onClose: () => void }) {
   const handleManualLog = (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    const startIso = fromLocalDateTimeInput(manualStart);
-    const endIso = fromLocalDateTimeInput(manualEnd);
+    const startIso = fromLocalDateTimeInput(manualStart, data.activityPreferences.timezone);
+    const endIso = fromLocalDateTimeInput(manualEnd, data.activityPreferences.timezone);
     if (!startIso || !endIso || Date.parse(endIso) < Date.parse(startIso)) {
       setErrorMsg('End time must be valid and after start time.');
       return;

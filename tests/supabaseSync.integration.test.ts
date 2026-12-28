@@ -27,6 +27,7 @@ interface MockDB {
   queriedTables: string[];
   schemaErrors: string[];
   failTableOnce: Set<string>;
+  failWriteOnce: Set<string>;
 }
 
 /**
@@ -43,6 +44,7 @@ function createSchemaStrictMockSupabase(initial: Record<string, Row[]> = {}) {
     queriedTables: [],
     schemaErrors: [],
     failTableOnce: new Set(),
+    failWriteOnce: new Set(),
   };
 
   const getRows = (fullKey: string): Row[] => {
@@ -86,6 +88,7 @@ function createSchemaStrictMockSupabase(initial: Record<string, Row[]> = {}) {
     let orderCol: string | null = null;
     let orderAsc = true;
     let limitCount: number | null = null;
+    let rangeBounds: [number, number] | null = null;
 
     const execute = async () => {
       if (!TABLE_COLUMN_CONTRACTS[fullKey]) {
@@ -121,6 +124,11 @@ function createSchemaStrictMockSupabase(initial: Record<string, Row[]> = {}) {
         return { data: null, error: { message: `Simulated transient failure on ${fullKey}` } };
       }
 
+      if (mode !== 'select' && db.failWriteOnce.has(fullKey)) {
+        db.failWriteOnce.delete(fullKey);
+        return { data: null, error: { message: `Simulated write failure on ${fullKey}` } };
+      }
+
       const rows = getRows(fullKey);
 
       if (mode === 'select') {
@@ -133,6 +141,7 @@ function createSchemaStrictMockSupabase(initial: Record<string, Row[]> = {}) {
             return orderAsc ? av.localeCompare(bv) : bv.localeCompare(av);
           });
         }
+        if (rangeBounds) result = result.slice(rangeBounds[0], rangeBounds[1] + 1);
         if (limitCount !== null) result = result.slice(0, limitCount);
         return { data: result, error: null };
       }
@@ -157,8 +166,8 @@ function createSchemaStrictMockSupabase(initial: Record<string, Row[]> = {}) {
 
       if (mode === 'upsert') {
         if (payload) {
-          const keyVal = payload[onConflict];
-          const idx = rows.findIndex((r) => r[onConflict] === keyVal);
+          const conflictCols = onConflict.split(',').map((s) => s.trim()).filter(Boolean);
+          const idx = rows.findIndex((r) => conflictCols.every((c) => r[c] === payload![c]));
           if (idx >= 0) {
             rows[idx] = { ...rows[idx], ...payload };
           } else {
@@ -242,6 +251,10 @@ function createSchemaStrictMockSupabase(initial: Record<string, Row[]> = {}) {
       },
       limit: (n: number) => {
         limitCount = n;
+        return builder;
+      },
+      range: (from: number, to: number) => {
+        rangeBounds = [from, to];
         return builder;
       },
       then: (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) =>
@@ -747,5 +760,161 @@ describe('Strict schema-contract reconciliation (all 20 collections + settings)'
     expect(pullRes.merged.tasks.map((t) => t.title).sort()).toEqual(['Cloud task', 'Offline new task']);
     expect(pullRes.errors).toHaveLength(1);
     expect(pullRes.errors[0]).toContain('finance.transactions');
+  });
+
+  it('syncs activity.preferences, isolates personal activity/revision records by user, and defers dependent revisions on failure', async () => {
+    const OTHER_USER = '99999999-9999-4999-8999-999999999999';
+    const OTHER_ACT_ID = '88888888-8888-4888-8888-888888888888';
+    const OTHER_REV_ID = '77777777-7777-4777-8777-777777777777';
+    const MY_ACT_ID = '66666666-6666-4666-8666-666666666666';
+    const MY_REV_ID = '55555555-5555-4555-8555-555555555555';
+
+    const { client, db } = createSchemaStrictMockSupabase({
+      'activity.records': [
+        {
+          id: OTHER_ACT_ID,
+          workspace_id: WS_ID,
+          user_id: OTHER_USER,
+          activity_type: 'sleep',
+          title: 'Private sleep of another member',
+          started_at: '2026-12-27T22:00:00.000Z',
+          ended_at: '2026-12-28T06:00:00.000Z',
+          duration_seconds: 28800,
+          status: 'completed',
+          capture_method: 'timer',
+          source_class: 'timer_derived',
+          original_started_at: '2026-12-27T22:00:00.000Z',
+          original_ended_at: '2026-12-28T06:00:00.000Z',
+          metadata: {},
+          version: 1,
+          created_at: '2026-12-28T06:00:00.000Z',
+          updated_at: '2026-12-28T06:00:00.000Z',
+        },
+      ],
+      'activity.revisions': [
+        {
+          id: OTHER_REV_ID,
+          workspace_id: WS_ID,
+          activity_id: OTHER_ACT_ID,
+          edited_by: OTHER_USER,
+          reason: 'Private edit',
+          previous_snapshot: {},
+          next_snapshot: {},
+          created_at: '2026-12-28T06:10:00.000Z',
+        },
+      ],
+    });
+
+    // 1. Push activity.preferences
+    const prefPush = await pushSyncQueue({
+      client,
+      workspaceId: WS_ID,
+      userId: USER_ID,
+      queue: [
+        createQueueItem({
+          table: 'activity_preferences',
+          entityId: `${WS_ID}:${USER_ID}`,
+          operation: 'upsert',
+          payload: {
+            timezone: 'Africa/Blantyre',
+            sleepTargetMinutes: 510,
+            studyDailyTargetMinutes: 240,
+            pomodoroWorkMinutes: 50,
+            pomodoroBreakMinutes: 10,
+            pomodoroLongBreakMinutes: 20,
+            preventDuplicateActive: true,
+            alertsEnabled: true,
+            soundEnabled: false,
+            updatedAt: '2026-12-28T07:00:00.000Z',
+          },
+          localUpdatedAt: '2026-12-28T07:00:00.000Z',
+        }),
+      ],
+    });
+    expect(prefPush.failedCount).toBe(0);
+    expect(db.tables.get('activity.preferences')?.[0]?.timezone).toBe('Africa/Blantyre');
+
+    // 2. When parent activity upsert fails, dependent revision is deferred instead of creating orphan FK write
+    db.failWriteOnce.add('activity.records');
+    const actQueue = createQueueItem({
+      table: 'activities',
+      entityId: MY_ACT_ID,
+      operation: 'upsert',
+      payload: {
+        id: MY_ACT_ID,
+        workspaceId: WS_ID,
+        userId: USER_ID,
+        activityType: 'study',
+        title: 'My study session',
+        contextModule: 'academics',
+        contextRefId: null,
+        startedAt: '2026-12-28T08:00:00.000Z',
+        endedAt: '2026-12-28T09:00:00.000Z',
+        durationSeconds: 3600,
+        status: 'corrected',
+        captureMethod: 'timer',
+        sourceClass: 'user_corrected',
+        qualityRating: 4,
+        notes: '',
+        originalStartedAt: '2026-12-28T08:00:00.000Z',
+        originalEndedAt: '2026-12-28T09:30:00.000Z',
+        metadata: {},
+        version: 2,
+        createdAt: '2026-12-28T08:00:00.000Z',
+        updatedAt: '2026-12-28T09:05:00.000Z',
+      },
+      localUpdatedAt: '2026-12-28T09:05:00.000Z',
+    });
+    const revQueue = createQueueItem({
+      table: 'activityRevisions',
+      entityId: MY_REV_ID,
+      operation: 'upsert',
+      payload: {
+        id: MY_REV_ID,
+        workspaceId: WS_ID,
+        activityId: MY_ACT_ID,
+        editedBy: USER_ID,
+        reason: 'Stopped timer late',
+        previousSnapshot: { durationSeconds: 5400 },
+        nextSnapshot: { durationSeconds: 3600 },
+        createdAt: '2026-12-28T09:05:00.000Z',
+        updatedAt: '2026-12-28T09:05:00.000Z',
+      },
+      localUpdatedAt: '2026-12-28T09:05:00.000Z',
+    });
+
+    const deferred = await pushSyncQueue({
+      client,
+      workspaceId: WS_ID,
+      userId: USER_ID,
+      queue: [actQueue, revQueue],
+    });
+    expect(deferred.failedCount).toBe(2);
+    expect(deferred.errors.some((e) => e.includes('Deferred revision'))).toBe(true);
+    expect(db.tables.get('activity.revisions')?.some((r) => r.id === MY_REV_ID)).toBe(false);
+
+    // 3. Retry succeeds idempotently with zero duplicates
+    const retried = await pushSyncQueue({
+      client,
+      workspaceId: WS_ID,
+      userId: USER_ID,
+      queue: deferred.nextQueue,
+    });
+    expect(retried.failedCount).toBe(0);
+    expect(retried.syncedCount).toBe(2);
+
+    // 4. Pull scoped by userId MUST exclude the other workspace member's private sleep/revision rows
+    const pullRes = await pullAuthenticatedWorkspace({
+      client,
+      workspaceId: WS_ID,
+      userId: USER_ID,
+      localData: createEmptyWorkspaceData('Owner'),
+      pendingQueue: [],
+    });
+    expect(db.schemaErrors).toEqual([]);
+    expect(pullRes.merged.activityPreferences.timezone).toBe('Africa/Blantyre');
+    expect(pullRes.merged.activityPreferences.pomodoroWorkMinutes).toBe(50);
+    expect(pullRes.merged.activities.map((a) => a.id)).toEqual([MY_ACT_ID]);
+    expect(pullRes.merged.activityRevisions.map((r) => r.id)).toEqual([MY_REV_ID]);
   });
 });

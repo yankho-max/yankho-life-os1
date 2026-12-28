@@ -54,9 +54,13 @@ Custom-schema tables (`0003`–`0005`):
 6. **`0008_integrations_and_context.sql`** *(pending live apply)*:
    - Creates `integrations` schema (`providers` seeded with 6 providers, `connections`, `credential_vault`, `permission_grants`, `sync_cursors`, `sync_history`, `external_records`, `webhook_subscriptions`, append-only `audit_events`) with RLS enabled on every table.
    - `integrations.credential_vault` has **zero `public`/`anon`/`authenticated` grants** (strictly server-side `service_role` only).
-7. **`0009_activity_capture_and_timers.sql`** *(pending live apply)*:
-   - Creates `activity` schema (`records`, append-only `revisions`, `preferences`) with RLS enforcing workspace membership via `core.is_workspace_member(workspace_id)` and user ownership (`user_id = auth.uid()` / `edited_by = auth.uid()`).
-   - Adds partial and composite B-tree indexes for paginated timelines, activity-type analytics, module linkage, and active/paused timers.
+7. **`0009_activity_capture_and_timers.sql`** *(hardened · pending live apply)*:
+   - Creates `activity` schema (`records`, append-only `revisions`, `preferences`) with pre-flight dependency checks (`public.workspaces`, `auth.users`, `core.is_workspace_member(uuid)`, `core.set_updated_at()`).
+   - Enforces **strict per-user ownership on all verbs** (workspace membership alone never grants access to another member's personal sleep/focus/wellbeing records):
+     - `activity.records` (`SELECT`/`INSERT`/`UPDATE`/`DELETE`): `core.is_workspace_member(workspace_id) and user_id = auth.uid()`
+     - `activity.revisions` (append-only `SELECT`/`INSERT`): `core.is_workspace_member(workspace_id) and edited_by = auth.uid()`, plus `INSERT` checks parent `activity.records` row belongs to `auth.uid()` in the same workspace
+     - `activity.preferences` (`SELECT`/`INSERT`/`UPDATE`/`DELETE`): `core.is_workspace_member(workspace_id) and user_id = auth.uid()`
+   - Adds partial and composite B-tree indexes for paginated timelines, activity-type analytics, revision history (`idx_activity_revisions_ws_editor_created`), module linkage, and active/paused timers.
 
 ## Compatibility Verification Required Before Applying `0003`–`0009`
 Migrations `0001` and `0002` are **not** stored in this workspace and no live DB credentials are configured here. Before running `0003`–`0009` in the live Supabase SQL Editor:

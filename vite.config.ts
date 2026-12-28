@@ -80,7 +80,8 @@ export default defineConfig({
         ],
       },
       devOptions: {
-        enabled: true,
+        // Disabled in dev preview because HMR/WebSocket is off; production builds still emit dist/sw.js.
+        enabled: false,
         type: 'module',
       },
     }),

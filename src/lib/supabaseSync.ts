@@ -3,7 +3,9 @@ import { detectConflict, getRetryDelayMs } from './sync.ts';
 import type {
   ActivityCaptureMethod,
   ActivityMetadata,
+  ActivityPreferences,
   ActivityRecord,
+  ActivityRevision,
   ActivitySourceClass,
   ActivityStatus,
   ActivityType,
@@ -57,6 +59,8 @@ export interface TableMapping<T extends Record<string, unknown> = Record<string,
   primaryKey: string;
   /** Exact column name storing acting user UUID on insert, or null if absent. */
   actorColumn: string | null;
+  /** When set, enforces strict per-user ownership filter (user_id / edited_by) alongside RLS. */
+  ownerColumn?: string;
   hasDeletedAt: boolean;
   hasUpdatedAt: boolean;
   /** True for append-only tables (SELECT + INSERT only; no UPDATE/DELETE RLS grant). */
@@ -879,6 +883,7 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     table: 'records',
     primaryKey: 'id',
     actorColumn: 'user_id',
+    ownerColumn: 'user_id',
     hasDeletedAt: true,
     hasUpdatedAt: true,
     isAppendOnly: false,
@@ -936,6 +941,7 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
     table: 'revisions',
     primaryKey: 'id',
     actorColumn: 'edited_by',
+    ownerColumn: 'edited_by',
     hasDeletedAt: false,
     hasUpdatedAt: false,
     isAppendOnly: true,
@@ -1053,6 +1059,49 @@ function isSettingsTable(table: string): boolean {
   return table === 'workspace_settings' || table === 'settings';
 }
 
+function isActivityPreferencesTable(table: string): boolean {
+  return table === 'activity_preferences' || table === 'activityPreferences';
+}
+
+export function activityPreferencesToRemote(
+  prefs: ActivityPreferences,
+  workspaceId: string,
+  userId: string
+): Record<string, unknown> {
+  return {
+    workspace_id: workspaceId,
+    user_id: userId,
+    timezone: asString(prefs.timezone, 'UTC'),
+    sleep_target_minutes: Math.max(120, Math.min(900, Math.round(asNumber(prefs.sleepTargetMinutes, 480)))),
+    study_daily_target_minutes: Math.max(0, Math.min(960, Math.round(asNumber(prefs.studyDailyTargetMinutes, 180)))),
+    pomodoro_work_minutes: Math.max(5, Math.min(120, Math.round(asNumber(prefs.pomodoroWorkMinutes, 25)))),
+    pomodoro_break_minutes: Math.max(1, Math.min(60, Math.round(asNumber(prefs.pomodoroBreakMinutes, 5)))),
+    pomodoro_long_break_minutes: Math.max(5, Math.min(90, Math.round(asNumber(prefs.pomodoroLongBreakMinutes, 15)))),
+    prevent_duplicate_active: prefs.preventDuplicateActive !== false,
+    alerts_enabled: Boolean(prefs.alertsEnabled),
+    sound_enabled: Boolean(prefs.soundEnabled),
+    updated_at: asString(prefs.updatedAt) || new Date().toISOString(),
+  };
+}
+
+export function activityPreferencesFromRemote(
+  row: Record<string, unknown>,
+  fallback: ActivityPreferences
+): ActivityPreferences {
+  return {
+    timezone: asString(row.timezone, fallback.timezone),
+    sleepTargetMinutes: Math.max(120, Math.min(900, Math.round(asNumber(row.sleep_target_minutes, fallback.sleepTargetMinutes)))),
+    studyDailyTargetMinutes: Math.max(0, Math.min(960, Math.round(asNumber(row.study_daily_target_minutes, fallback.studyDailyTargetMinutes)))),
+    pomodoroWorkMinutes: Math.max(5, Math.min(120, Math.round(asNumber(row.pomodoro_work_minutes, fallback.pomodoroWorkMinutes)))),
+    pomodoroBreakMinutes: Math.max(1, Math.min(60, Math.round(asNumber(row.pomodoro_break_minutes, fallback.pomodoroBreakMinutes)))),
+    pomodoroLongBreakMinutes: Math.max(5, Math.min(90, Math.round(asNumber(row.pomodoro_long_break_minutes, fallback.pomodoroLongBreakMinutes)))),
+    preventDuplicateActive: row.prevent_duplicate_active !== false,
+    alertsEnabled: Boolean(row.alerts_enabled),
+    soundEnabled: Boolean(row.sound_enabled),
+    updatedAt: asString(row.updated_at, fallback.updatedAt),
+  };
+}
+
 export async function pushSyncQueue(params: {
   client: SupabaseClient;
   workspaceId: string;
@@ -1069,6 +1118,7 @@ export async function pushSyncQueue(params: {
   let syncedCount = 0;
   let failedCount = 0;
   let conflictCount = 0;
+  const failedActivityIds = new Set<string>();
 
   for (const item of queue) {
     if (item.status === 'synced') {
@@ -1106,6 +1156,34 @@ export async function pushSyncQueue(params: {
       continue;
     }
 
+    // Handle per-user activity preferences (keyed by workspace_id, user_id)
+    if (isActivityPreferencesTable(item.table)) {
+      const prefs = item.payload as ActivityPreferences;
+      const remoteRow = activityPreferencesToRemote(
+        { ...prefs, updatedAt: item.localUpdatedAt || prefs.updatedAt },
+        workspaceId,
+        userId
+      );
+      const { error } = await getTable(client, 'activity', 'preferences').upsert(remoteRow, {
+        onConflict: 'workspace_id,user_id',
+      });
+      if (error) {
+        failedCount += 1;
+        const attempts = item.attempts + 1;
+        errors.push(`activity.preferences: ${error.message}`);
+        nextQueue.push({
+          ...item,
+          attempts,
+          status: attempts >= MAX_SYNC_ATTEMPTS ? 'failed' : 'retrying',
+          lastError: `${error.message} (next retry in ${Math.round(getRetryDelayMs(attempts) / 1000)}s)`,
+        });
+      } else {
+        syncedCount += 1;
+        nextQueue.push({ ...item, status: 'synced', lastError: null });
+      }
+      continue;
+    }
+
     const mapping = COLLECTION_MAPPINGS[item.table as SyncCollectionKey];
     if (!mapping) {
       failedCount += 1;
@@ -1113,6 +1191,24 @@ export async function pushSyncQueue(params: {
       errors.push(msg);
       nextQueue.push({ ...item, status: 'failed', lastError: msg, attempts: item.attempts + 1 });
       continue;
+    }
+
+    // Defer dependent append-only revisions when parent activity failed in this batch
+    if (item.table === 'activityRevisions') {
+      const revPayload = item.payload as { activityId?: string };
+      if (revPayload?.activityId && failedActivityIds.has(revPayload.activityId)) {
+        failedCount += 1;
+        const attempts = item.attempts + 1;
+        const msg = 'Deferred revision until parent activity record syncs.';
+        errors.push(`activity.revisions: ${msg}`);
+        nextQueue.push({
+          ...item,
+          attempts,
+          status: attempts >= MAX_SYNC_ATTEMPTS ? 'failed' : 'retrying',
+          lastError: msg,
+        });
+        continue;
+      }
     }
 
     // 1. Check idempotency key so retried mutations do not double-apply
@@ -1139,17 +1235,22 @@ export async function pushSyncQueue(params: {
       }
 
       const target = getTable(client, mapping.schema, mapping.table);
-      const { error } = mapping.hasDeletedAt
-        ? await target
+      let delQuery = mapping.hasDeletedAt
+        ? target
             .update({ deleted_at: new Date(nowMs).toISOString() })
             .eq(mapping.primaryKey, item.entityId)
             .eq('workspace_id', workspaceId)
-        : await target
+        : target
             .delete()
             .eq(mapping.primaryKey, item.entityId)
             .eq('workspace_id', workspaceId);
+      if (mapping.ownerColumn) {
+        delQuery = delQuery.eq(mapping.ownerColumn, userId);
+      }
+      const { error } = await delQuery;
 
       if (error) {
+        if (item.table === 'activities') failedActivityIds.add(item.entityId);
         failedCount += 1;
         const attempts = item.attempts + 1;
         errors.push(`${mapping.schema}.${mapping.table} delete: ${error.message}`);
@@ -1162,7 +1263,7 @@ export async function pushSyncQueue(params: {
         continue;
       }
     } else if (mapping.isAppendOnly) {
-      // Append-only tables (e.g. intelligence.execution_logs) have SELECT + INSERT grants only
+      // Append-only tables (e.g. activity.revisions, intelligence.execution_logs) have SELECT + INSERT grants only
       const remotePayload = mapping.toRemote(
         item.payload as Record<string, unknown>,
         workspaceId,
@@ -1185,11 +1286,14 @@ export async function pushSyncQueue(params: {
       // Optimistic conflict check against remote updated_at
       let remoteExists = false;
       if (mapping.hasUpdatedAt) {
-        const existingRes = await getTable(client, mapping.schema, mapping.table)
+        let existingQuery = getTable(client, mapping.schema, mapping.table)
           .select('*')
           .eq(mapping.primaryKey, item.entityId)
-          .eq('workspace_id', workspaceId)
-          .limit(1);
+          .eq('workspace_id', workspaceId);
+        if (mapping.ownerColumn) {
+          existingQuery = existingQuery.eq(mapping.ownerColumn, userId);
+        }
+        const existingRes = await existingQuery.limit(1);
 
         if (!existingRes.error && Array.isArray(existingRes.data) && existingRes.data.length > 0) {
           remoteExists = true;
@@ -1219,21 +1323,31 @@ export async function pushSyncQueue(params: {
         workspaceId,
         userId
       );
-      // Preserve original creator/recorder on updates so collaborators never overwrite created_by
-      if (remoteExists && mapping.actorColumn && mapping.actorColumn in remotePayload) {
+      // Enforce ownership on user-owned tables; preserve original creator on shared tables
+      if (mapping.ownerColumn) {
+        remotePayload[mapping.ownerColumn] = userId;
+      } else if (remoteExists && mapping.actorColumn && mapping.actorColumn in remotePayload) {
         delete remotePayload[mapping.actorColumn];
       }
 
-      const writeRes = remoteExists
-        ? await getTable(client, mapping.schema, mapping.table)
-            .update(remotePayload)
-            .eq(mapping.primaryKey, item.entityId)
-            .eq('workspace_id', workspaceId)
-        : await getTable(client, mapping.schema, mapping.table).upsert(remotePayload, {
-            onConflict: mapping.primaryKey,
-          });
+      let writeRes;
+      if (remoteExists) {
+        let updateQuery = getTable(client, mapping.schema, mapping.table)
+          .update(remotePayload)
+          .eq(mapping.primaryKey, item.entityId)
+          .eq('workspace_id', workspaceId);
+        if (mapping.ownerColumn) {
+          updateQuery = updateQuery.eq(mapping.ownerColumn, userId);
+        }
+        writeRes = await updateQuery;
+      } else {
+        writeRes = await getTable(client, mapping.schema, mapping.table).upsert(remotePayload, {
+          onConflict: mapping.primaryKey,
+        });
+      }
 
       if (writeRes.error) {
+        if (item.table === 'activities') failedActivityIds.add(item.entityId);
         failedCount += 1;
         const attempts = item.attempts + 1;
         errors.push(`${mapping.schema}.${mapping.table} upsert: ${writeRes.error.message}`);
@@ -1285,10 +1399,13 @@ export interface PullWorkspaceResult {
 export async function pullAuthenticatedWorkspace(params: {
   client: SupabaseClient;
   workspaceId: string;
+  userId?: string;
   localData: WorkspaceData;
   pendingQueue: SyncQueueItem[];
+  activityPageLimit?: number;
 }): Promise<PullWorkspaceResult> {
-  const { client, workspaceId, localData, pendingQueue } = params;
+  const { client, workspaceId, userId, localData, pendingQueue } = params;
+  const activityLimit = Math.max(1, Math.min(500, Math.floor(params.activityPageLimit ?? 200)));
   const errors: string[] = [];
   const loadedTables: string[] = [];
   const conflicts: SyncConflict[] = [];
@@ -1326,16 +1443,52 @@ export async function pullAuthenticatedWorkspace(params: {
     }
   }
 
-  // Pull every mapped collection scoped to workspace_id
+  // Load per-user activity preferences (scoped strictly to workspace_id + user_id)
+  if (userId) {
+    const hasPendingPrefs = pendingQueue.some(
+      (q) => isActivityPreferencesTable(q.table) && q.status !== 'synced'
+    );
+    const prefsRes = await getTable(client, 'activity', 'preferences')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .eq('user_id', userId)
+      .limit(1);
+
+    if (prefsRes.error) {
+      errors.push(`activity.preferences: ${prefsRes.error.message}`);
+    } else {
+      loadedTables.push('activity.preferences');
+      const row = Array.isArray(prefsRes.data)
+        ? (prefsRes.data[0] as Record<string, unknown> | undefined)
+        : undefined;
+      if (row && !hasPendingPrefs) {
+        next.activityPreferences = activityPreferencesFromRemote(row, next.activityPreferences);
+      }
+    }
+  }
+
+  // Pull every mapped collection scoped to workspace_id (+ strict owner filter when ownerColumn is set)
   for (const key of ALL_SYNC_COLLECTIONS) {
     const mapping = COLLECTION_MAPPINGS[key];
     let query = getTable(client, mapping.schema, mapping.table)
       .select('*')
       .eq('workspace_id', workspaceId);
 
+    // Enforce user ownership filter alongside RLS for personal tables
+    if (mapping.ownerColumn && userId) {
+      query = query.eq(mapping.ownerColumn, userId);
+    }
+
     // Only filter deleted_at on tables verified to carry a deleted_at column
     if (mapping.hasDeletedAt) {
       query = query.is('deleted_at', null);
+    }
+
+    // Paginate activity tables so boot/sync never pulls unbounded history
+    if (key === 'activities') {
+      query = query.order('started_at', { ascending: false }).range(0, activityLimit - 1);
+    } else if (key === 'activityRevisions') {
+      query = query.order('created_at', { ascending: false }).range(0, activityLimit - 1);
     }
 
     const res = await query;
@@ -1403,6 +1556,7 @@ export async function pullAuthenticatedWorkspace(params: {
 export interface ActivityPageQuery {
   client: SupabaseClient;
   workspaceId: string;
+  userId?: string;
   fromIso?: string;
   toIso?: string;
   activityType?: ActivityType;
@@ -1430,15 +1584,16 @@ export async function fetchActivityPage(params: ActivityPageQuery): Promise<Acti
   let query = getTable(params.client, mapping.schema, mapping.table)
     .select('*')
     .eq('workspace_id', params.workspaceId)
-    .is('deleted_at', null)
-    .order('started_at', { ascending: false })
-    .range(offset, offset + limit);
+    .is('deleted_at', null);
 
+  if (params.userId) query = query.eq('user_id', params.userId);
   if (params.fromIso) query = query.gte('started_at', params.fromIso);
   if (params.toIso) query = query.lte('started_at', params.toIso);
   if (params.activityType) query = query.eq('activity_type', params.activityType);
 
-  const res = await query;
+  const res = await query
+    .order('started_at', { ascending: false })
+    .range(offset, offset + limit);
   if (res.error) {
     return { rows: [], error: res.error.message, limit, offset, hasMore: false };
   }
@@ -1447,6 +1602,40 @@ export async function fetchActivityPage(params: ActivityPageQuery): Promise<Acti
   const pageRows = raw
     .slice(0, limit)
     .map((r) => mapping.fromRemote(r as Record<string, unknown>) as unknown as ActivityRecord);
+
+  return { rows: pageRows, error: null, limit, offset, hasMore };
+}
+
+export async function fetchActivityRevisionsPage(params: {
+  client: SupabaseClient;
+  workspaceId: string;
+  userId?: string;
+  activityId?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ rows: ActivityRevision[]; error: string | null; limit: number; offset: number; hasMore: boolean }> {
+  const limit = Math.max(1, Math.min(200, Math.floor(params.limit ?? 50)));
+  const offset = Math.max(0, Math.floor(params.offset ?? 0));
+  const mapping = COLLECTION_MAPPINGS.activityRevisions;
+
+  let query = getTable(params.client, mapping.schema, mapping.table)
+    .select('*')
+    .eq('workspace_id', params.workspaceId);
+
+  if (params.userId) query = query.eq('edited_by', params.userId);
+  if (params.activityId) query = query.eq('activity_id', params.activityId);
+
+  const res = await query
+    .order('created_at', { ascending: false })
+    .range(offset, offset + limit);
+  if (res.error) {
+    return { rows: [], error: res.error.message, limit, offset, hasMore: false };
+  }
+  const raw = Array.isArray(res.data) ? res.data : [];
+  const hasMore = raw.length > limit;
+  const pageRows = raw
+    .slice(0, limit)
+    .map((r) => mapping.fromRemote(r as Record<string, unknown>) as unknown as ActivityRevision);
 
   return { rows: pageRows, error: null, limit, offset, hasMore };
 }

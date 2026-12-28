@@ -3,12 +3,14 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createEmptyWorkspaceData } from '../src/lib/idb.ts';
 import {
+  fetchActivityPage,
+  fetchActivityRevisionsPage,
   pullAuthenticatedWorkspace,
   pushSyncQueue,
   resolveUserWorkspace,
 } from '../src/lib/supabaseSync.ts';
 import { createQueueItem } from '../src/lib/sync.ts';
-import type { DailyPlan, Goal, Habit, HabitEntry, Task } from '../src/types/os.ts';
+import type { ActivityRecord, ActivityRevision, DailyPlan, Goal, Habit, HabitEntry, Task } from '../src/types/os.ts';
 
 /**
  * Live Supabase integration test suite.
@@ -45,6 +47,8 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
   const testGoalId = crypto.randomUUID();
   const testHabitId = crypto.randomUUID();
   const testHabitEntryId = crypto.randomUUID();
+  const testActivityId = crypto.randomUUID();
+  const testRevisionId = crypto.randomUUID();
   const testDate = '2099-12-28';
 
   beforeAll(async () => {
@@ -71,6 +75,7 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
   afterAll(async () => {
     if (!client || !workspaceId) return;
     // Delete ONLY test-owned rows created by this test run
+    await client.schema('activity').from('records').delete().eq('id', testActivityId).eq('workspace_id', workspaceId).eq('user_id', userId);
     await client.from('habit_entries').delete().eq('id', testHabitEntryId).eq('workspace_id', workspaceId);
     await client.from('habits').delete().eq('id', testHabitId).eq('workspace_id', workspaceId);
     await client.from('goals').delete().eq('id', testGoalId).eq('workspace_id', workspaceId);
@@ -201,5 +206,123 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
       ],
     });
     expect(delRes.failedCount).toBe(0);
+  });
+
+  it('pushes, paginates, enforces ownership RLS, and keeps activity.revisions append-only on live Supabase', async () => {
+    const startIso = '2099-12-27T22:00:00.000Z';
+    const endIso = '2099-12-28T06:00:00.000Z';
+    const now = new Date().toISOString();
+
+    const rec: ActivityRecord = {
+      id: testActivityId,
+      workspaceId,
+      userId,
+      activityType: 'sleep',
+      title: 'LIVE_TEST_SLEEP',
+      contextModule: 'wellness',
+      contextRefId: null,
+      startedAt: startIso,
+      endedAt: endIso,
+      durationSeconds: 8 * 3600,
+      status: 'corrected',
+      captureMethod: 'manual',
+      sourceClass: 'user_corrected',
+      qualityRating: 4,
+      notes: 'Dedicated live test record',
+      originalStartedAt: startIso,
+      originalEndedAt: '2099-12-28T07:00:00.000Z',
+      metadata: { timerMode: 'sleep' },
+      version: 2,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const rev: ActivityRevision = {
+      id: testRevisionId,
+      workspaceId,
+      activityId: testActivityId,
+      editedBy: userId,
+      reason: 'LIVE_TEST_CORRECTION',
+      previousSnapshot: { durationSeconds: 9 * 3600 },
+      nextSnapshot: { durationSeconds: 8 * 3600 },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const pushRes = await pushSyncQueue({
+      client,
+      workspaceId,
+      userId,
+      queue: [
+        createQueueItem({ table: 'activities', entityId: testActivityId, operation: 'upsert', payload: rec, localUpdatedAt: now }),
+        createQueueItem({ table: 'activityRevisions', entityId: testRevisionId, operation: 'upsert', payload: rev, localUpdatedAt: now }),
+        createQueueItem({
+          table: 'activity_preferences',
+          entityId: `${workspaceId}:${userId}`,
+          operation: 'upsert',
+          payload: {
+            timezone: 'UTC',
+            sleepTargetMinutes: 480,
+            studyDailyTargetMinutes: 180,
+            pomodoroWorkMinutes: 25,
+            pomodoroBreakMinutes: 5,
+            pomodoroLongBreakMinutes: 15,
+            preventDuplicateActive: true,
+            alertsEnabled: false,
+            soundEnabled: false,
+            updatedAt: now,
+          },
+          localUpdatedAt: now,
+        }),
+      ],
+    });
+    expect(pushRes.failedCount).toBe(0);
+    expect(pushRes.errors).toEqual([]);
+
+    // Confirm paginated reads return test-owned records
+    const actPage = await fetchActivityPage({ client, workspaceId, userId, limit: 20, offset: 0 });
+    expect(actPage.error).toBeNull();
+    expect(actPage.rows.some((r) => r.id === testActivityId)).toBe(true);
+
+    const revPage = await fetchActivityRevisionsPage({ client, workspaceId, userId, activityId: testActivityId });
+    expect(revPage.error).toBeNull();
+    expect(revPage.rows.some((r) => r.id === testRevisionId)).toBe(true);
+
+    // Confirm UPDATE on append-only activity.revisions is rejected by Postgres grants/RLS
+    const revUpdate = await client
+      .schema('activity')
+      .from('revisions')
+      .update({ reason: 'SHOULD_FAIL' })
+      .eq('id', testRevisionId);
+    expect(revUpdate.error).not.toBeNull();
+
+    // Optional cross-user RLS privacy check (when a second workspace member account is supplied)
+    const secondaryEmail = process.env.TEST_SECONDARY_SUPABASE_EMAIL ?? '';
+    const secondaryPassword = process.env.TEST_SECONDARY_SUPABASE_PASSWORD ?? '';
+    if (secondaryEmail && secondaryPassword) {
+      const otherClient = createClient(url, anonKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const signIn2 = await otherClient.auth.signInWithPassword({
+        email: secondaryEmail,
+        password: secondaryPassword,
+      });
+      if (!signIn2.error && signIn2.data.user) {
+        const leakCheck = await otherClient
+          .schema('activity')
+          .from('records')
+          .select('id')
+          .eq('id', testActivityId);
+        expect(leakCheck.data ?? []).toHaveLength(0);
+
+        const revLeak = await otherClient
+          .schema('activity')
+          .from('revisions')
+          .select('id')
+          .eq('id', testRevisionId);
+        expect(revLeak.data ?? []).toHaveLength(0);
+        await otherClient.auth.signOut();
+      }
+    }
   });
 });

@@ -107,8 +107,8 @@ export function WellnessModule() {
   const handleManualSleep = (e: React.FormEvent) => {
     e.preventDefault();
     setSleepError(null);
-    const startIso = fromLocalDateTimeInput(bedtimeInput);
-    const endIso = fromLocalDateTimeInput(wakeInput);
+    const startIso = fromLocalDateTimeInput(bedtimeInput, tz);
+    const endIso = fromLocalDateTimeInput(wakeInput, tz);
     if (!startIso || !endIso || Date.parse(endIso) <= Date.parse(startIso)) {
       setSleepError('Wake-up time must be after bedtime.');
       return;

@@ -276,14 +276,18 @@ async function startServer() {
     app.get('/@vite/client', async (req, res, next) => {
       try {
         const result = await vite.transformRequest(req.originalUrl);
-        const needle = 'transport.connect(createHMRHandler(handleMessage));';
-        if (!result?.code || !result.code.includes(needle)) {
+        const connectNeedle = 'transport.connect(createHMRHandler(handleMessage));';
+        const sendNeedle = 'else throw new SendBeforeConnectError("send was called before connect");';
+        if (!result?.code || !result.code.includes(connectNeedle)) {
           next();
           return;
         }
+        const patched = result.code
+          .replace(connectNeedle, '/* HMR WebSocket disabled in server.ts */')
+          .replace(sendNeedle, 'else return; /* HMR disabled in server.ts */');
         res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache');
-        res.send(result.code.replace(needle, '/* HMR WebSocket disabled in server.ts */'));
+        res.send(patched);
       } catch {
         next();
       }

@@ -1,12 +1,26 @@
 -- Yankho Life OS — Migration 0009: Activity Capture, Universal Timers, Revisions & Preferences
 -- PENDING — Do NOT apply automatically until migrations 0001–0002 compatibility and 0003–0008 are verified live.
--- Security: strictly enforces workspace membership (core.is_workspace_member) and user ownership (user_id = auth.uid())
+-- Security: strictly enforces workspace membership (core.is_workspace_member) AND per-user ownership
+--           (user_id = auth.uid() on activity.records/preferences; edited_by = auth.uid() on activity.revisions)
 --           against public.workspace_members (never user_metadata). activity.revisions is append-only.
+--           Future sharing must use an explicit sharing grants table; workspace membership alone NEVER
+--           grants access to another user's personal sleep, focus, or wellbeing records.
+-- PostgREST: expose the `activity` schema in Supabase Dashboard -> Settings -> API -> Exposed schemas
+--            after applying this migration so @supabase/supabase-js client.schema('activity') can query it.
 
 do $$
 begin
+  if to_regclass('public.workspaces') is null then
+    raise exception 'Migration 0009 aborted: public.workspaces missing. Verify migration 0001 first.';
+  end if;
+  if to_regclass('auth.users') is null then
+    raise exception 'Migration 0009 aborted: auth.users missing.';
+  end if;
   if to_regprocedure('core.is_workspace_member(uuid)') is null then
     raise exception 'Migration 0009 aborted: core.is_workspace_member(uuid) missing. Apply migration 0004 first.';
+  end if;
+  if to_regprocedure('core.set_updated_at()') is null then
+    raise exception 'Migration 0009 aborted: core.set_updated_at() missing. Apply migration 0003 first.';
   end if;
 end $$;
 
@@ -86,6 +100,9 @@ create table if not exists activity.revisions (
 create index if not exists idx_activity_revisions_ws_activity
   on activity.revisions (workspace_id, activity_id, created_at desc);
 
+create index if not exists idx_activity_revisions_ws_editor_created
+  on activity.revisions (workspace_id, edited_by, created_at desc);
+
 -- 3. Per-user, per-workspace timer & goal preferences
 create table if not exists activity.preferences (
   workspace_id uuid not null references public.workspaces(id) on delete cascade,
@@ -119,11 +136,11 @@ alter table activity.records enable row level security;
 alter table activity.revisions enable row level security;
 alter table activity.preferences enable row level security;
 
--- RLS policies: activity.records
+-- RLS policies: activity.records (strict owner-only; workspace membership alone never grants access)
 drop policy if exists act_records_select on activity.records;
 create policy act_records_select on activity.records
   for select to authenticated
-  using (core.is_workspace_member(workspace_id));
+  using (core.is_workspace_member(workspace_id) and user_id = auth.uid());
 
 drop policy if exists act_records_insert on activity.records;
 create policy act_records_insert on activity.records
@@ -141,16 +158,26 @@ create policy act_records_delete on activity.records
   for delete to authenticated
   using (core.is_workspace_member(workspace_id) and user_id = auth.uid());
 
--- RLS policies: activity.revisions (append-only: SELECT + INSERT only)
+-- RLS policies: activity.revisions (append-only, strict owner-only: SELECT + INSERT only)
 drop policy if exists act_revisions_select on activity.revisions;
 create policy act_revisions_select on activity.revisions
   for select to authenticated
-  using (core.is_workspace_member(workspace_id));
+  using (core.is_workspace_member(workspace_id) and edited_by = auth.uid());
 
 drop policy if exists act_revisions_insert on activity.revisions;
 create policy act_revisions_insert on activity.revisions
   for insert to authenticated
-  with check (core.is_workspace_member(workspace_id) and edited_by = auth.uid());
+  with check (
+    core.is_workspace_member(workspace_id)
+    and edited_by = auth.uid()
+    and exists (
+      select 1
+      from activity.records ar
+      where ar.id = activity.revisions.activity_id
+        and ar.workspace_id = activity.revisions.workspace_id
+        and ar.user_id = auth.uid()
+    )
+  );
 
 -- RLS policies: activity.preferences (user-owned per workspace)
 drop policy if exists act_prefs_select on activity.preferences;

@@ -15,7 +15,9 @@ import {
   computeRemainingSeconds,
   formatDurationHMS,
   getActiveTimers,
+  getNotificationCapabilities,
   isCountdownExpired,
+  shouldFireReminder,
   triggerTimerAlert,
 } from '../lib/activityEngine.ts';
 import { useOS } from '../lib/store.tsx';
@@ -31,6 +33,8 @@ export function ActiveTimerBar() {
     recordActivityInterruption,
     updateActivityPreferences,
     markActivityAlertTriggered,
+    markActivityReminderTriggered,
+    advancePomodoroSession,
   } = useOS();
 
   const activeTimers = getActiveTimers(data.activities);
@@ -46,18 +50,40 @@ export function ActiveTimerBar() {
     return () => window.clearInterval(id);
   }, [activeTimers.length]);
 
-  // Fire optional countdown/Pomodoro completion alert once per run (survives page reload)
+  // Fire optional countdown/Pomodoro completion & reminder alerts once per run (survives page reload)
   useEffect(() => {
     for (const timer of activeTimers) {
+      const reminderSec = timer.metadata.reminderOffsetSeconds ?? 0;
+      if (reminderSec > 0 && shouldFireReminder(timer, reminderSec, nowMs)) {
+        const triggeredIso = new Date(nowMs).toISOString();
+        markActivityReminderTriggered(timer.id, triggeredIso);
+        triggerTimerAlert(
+          'Upcoming timer completion',
+          `${timer.title} has about ${Math.ceil(reminderSec / 60)} min remaining.`,
+          {
+            alertsEnabled: data.activityPreferences.alertsEnabled,
+            soundEnabled: data.activityPreferences.soundEnabled,
+            tag: `yankho-reminder-${timer.id}`,
+          }
+        );
+      }
+
       if (isCountdownExpired(timer, nowMs) && !timer.metadata.alertTriggeredAt) {
         const triggeredIso = new Date(nowMs).toISOString();
         markActivityAlertTriggered(timer.id, triggeredIso);
+        const isPomodoro = timer.metadata.timerMode === 'pomodoro';
+        const phase = timer.metadata.pomodoroPhase ?? 'work';
         triggerTimerAlert(
-          'Timer complete',
+          isPomodoro
+            ? phase === 'work'
+              ? 'Pomodoro focus complete'
+              : 'Break complete'
+            : 'Timer complete',
           `${timer.title} (${ACTIVITY_TYPE_META[timer.activityType].label}) has reached its target.`,
           {
             alertsEnabled: data.activityPreferences.alertsEnabled,
             soundEnabled: data.activityPreferences.soundEnabled,
+            tag: `yankho-complete-${timer.id}`,
           }
         );
       }
@@ -68,9 +94,12 @@ export function ActiveTimerBar() {
     data.activityPreferences.alertsEnabled,
     data.activityPreferences.soundEnabled,
     markActivityAlertTriggered,
+    markActivityReminderTriggered,
   ]);
 
   if (activeTimers.length === 0) return null;
+
+  const notifCaps = getNotificationCapabilities();
 
   const toggleAlerts = async () => {
     const next = !data.activityPreferences.alertsEnabled;
@@ -197,6 +226,39 @@ export function ActiveTimerBar() {
                   )}
                 </button>
 
+                {expired && timer.metadata.timerMode === 'pomodoro' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const res = advancePomodoroSession(timer.id);
+                      if (res) {
+                        triggerTimerAlert(
+                          res.nextPhase === 'work'
+                            ? 'Focus phase started'
+                            : res.nextPhase === 'long_break'
+                            ? 'Long break started'
+                            : 'Short break started',
+                          res.next.title,
+                          {
+                            alertsEnabled: data.activityPreferences.alertsEnabled,
+                            soundEnabled: data.activityPreferences.soundEnabled,
+                            tag: `yankho-pomo-${res.next.id}`,
+                          }
+                        );
+                      }
+                    }}
+                    className="px-2.5 min-h-[32px] flex items-center gap-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+                  >
+                    <span>
+                      {timer.metadata.pomodoroPhase === 'work'
+                        ? (timer.metadata.pomodoroCycle ?? 1) % 4 === 0
+                          ? 'Long break'
+                          : 'Start break'
+                        : 'Next focus'}
+                    </span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => completeActivitySession(timer.id)}
@@ -254,6 +316,11 @@ export function ActiveTimerBar() {
             </div>
           );
         })}
+        {data.activityPreferences.alertsEnabled && (
+          <p className="text-[11px] text-slate-400">
+            {notifCaps.summary}
+          </p>
+        )}
       </div>
     </div>
   );

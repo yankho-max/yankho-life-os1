@@ -342,6 +342,8 @@ export interface ActivityMetadata {
   rawInput?: string;
   customLabel?: string;
   alertTriggeredAt?: string | null;
+  reminderOffsetSeconds?: number | null;
+  reminderTriggeredAt?: string | null;
   [key: string]: unknown;
 }
 
