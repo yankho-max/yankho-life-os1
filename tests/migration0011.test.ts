@@ -2,108 +2,190 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const MIGRATIONS_DIR = path.resolve(process.cwd(), 'supabase/migrations');
+const SUPABASE_DIR = path.resolve(process.cwd(), 'supabase');
+const MIGRATIONS_DIR = path.join(SUPABASE_DIR, 'migrations');
+const ROLLBACK_DIR = path.join(SUPABASE_DIR, 'rollback');
+const VERIFY_DIR = path.join(SUPABASE_DIR, 'verification');
+
+function collectSqlFiles(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  const results: string[] = [];
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSqlFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith('.sql')) {
+      results.push(full);
+    }
+  }
+  return results.sort();
+}
 
 describe('Migration 0011 — Private schema privilege hardening & legacy registry least privilege', () => {
-  const sql = fs.readFileSync(
+  const migrationRaw = fs.readFileSync(
     path.join(MIGRATIONS_DIR, '0011_private_schema_and_legacy_registry_hardening.sql'),
     'utf8'
   );
-  const executableSql = sql.replace(/--.*$/gm, '');
+  const migrationSql = migrationRaw.replace(/--.*$/gm, '');
+
+  const rollbackRaw = fs.readFileSync(
+    path.join(ROLLBACK_DIR, '0011_private_schema_and_legacy_registry_hardening.rollback.sql'),
+    'utf8'
+  );
+  const rollbackSql = rollbackRaw.replace(/--.*$/gm, '');
+
+  const verifyRaw = fs.readFileSync(
+    path.join(VERIFY_DIR, '0011_private_schema_and_legacy_registry_verify.sql'),
+    'utf8'
+  );
+  const verifySql = verifyRaw.replace(/--.*$/gm, '');
+
+  it('captures an idempotent pre-migration ACL, RLS, and policy snapshot before hardening privileges', () => {
+    expect(migrationSql).toMatch(/create table if not exists private\._migration_0011_acl_snapshot/i);
+    expect(migrationSql).toMatch(
+      /revoke all on table private\._migration_0011_acl_snapshot from public,\s*anon,\s*authenticated;/i
+    );
+    expect(migrationSql).toMatch(/alter table private\._migration_0011_acl_snapshot enable row level security;/i);
+    expect(migrationSql).toMatch(/on conflict \(object_key\) do nothing;/i);
+
+    // Captures schema:private, private functions, and public.module_registry via aclexplode
+    expect(migrationSql).toMatch(/'schema:private'/);
+    expect(migrationSql).toMatch(/'private\.is_workspace_member\(uuid\)'/);
+    expect(migrationSql).toMatch(/'private\.is_workspace_admin\(uuid\)'/);
+    expect(migrationSql).toMatch(/'private\.handle_new_user\(\)'/);
+    expect(migrationSql).toMatch(/'table:public\.module_registry'/);
+    expect(migrationSql).toMatch(/aclexplode\(coalesce\(n\.nspacl,\s*acldefault\('n',\s*n\.nspowner\)\)\)/i);
+    expect(migrationSql).toMatch(/aclexplode\(coalesce\(p\.proacl,\s*acldefault\('f',\s*p\.proowner\)\)\)/i);
+    expect(migrationSql).toMatch(/aclexplode\(coalesce\(c\.relacl,\s*acldefault\('r',\s*c\.relowner\)\)\)/i);
+    expect(migrationSql).toMatch(/c\.relrowsecurity/i);
+    expect(migrationSql).toMatch(/c\.relforcerowsecurity/i);
+    expect(migrationSql).toMatch(/from pg_policies pol/i);
+  });
 
   it('hardens private schema & helper functions while preserving authenticated USAGE and RLS helper execution', () => {
-    expect(executableSql).not.toMatch(/user_metadata/i);
-    expect(executableSql).not.toMatch(/workspace_memberships/i);
+    expect(migrationSql).toMatch(/p\.prosecdef\s*=\s*true/i);
+    expect(migrationSql).toMatch(/raise exception/i);
 
-    // Must revoke public/anon schema access while keeping authenticated USAGE for dependent RLS policies
-    expect(executableSql).toMatch(/revoke all on schema private from public,\s*anon;/i);
-    expect(executableSql).toMatch(/grant usage on schema private to authenticated,\s*service_role;/i);
+    expect(migrationSql).toMatch(/revoke all on schema private from public,\s*anon;/i);
+    expect(migrationSql).toMatch(/grant usage on schema private to authenticated,\s*service_role;/i);
 
-    // Workspace helpers: revoke public & anon, keep explicit authenticated & service_role EXECUTE
-    expect(executableSql).toMatch(/revoke all on function private\.is_workspace_member\(uuid\) from public,\s*anon;/i);
-    expect(executableSql).toMatch(/grant execute on function private\.is_workspace_member\(uuid\) to authenticated,\s*service_role;/i);
+    expect(migrationSql).toMatch(/revoke all on function private\.is_workspace_member\(uuid\) from public,\s*anon;/i);
+    expect(migrationSql).toMatch(
+      /grant execute on function private\.is_workspace_member\(uuid\) to authenticated,\s*service_role;/i
+    );
 
-    expect(executableSql).toMatch(/revoke all on function private\.is_workspace_admin\(uuid\) from public,\s*anon;/i);
-    expect(executableSql).toMatch(/grant execute on function private\.is_workspace_admin\(uuid\) to authenticated,\s*service_role;/i);
+    expect(migrationSql).toMatch(/revoke all on function private\.is_workspace_admin\(uuid\) from public,\s*anon;/i);
+    expect(migrationSql).toMatch(
+      /grant execute on function private\.is_workspace_admin\(uuid\) to authenticated,\s*service_role;/i
+    );
 
-    // Trigger function: revoke public, anon, and authenticated direct RPC execution without dropping/recreating triggers
-    expect(executableSql).toMatch(/revoke all on function private\.handle_new_user\(\) from public,\s*anon,\s*authenticated;/i);
-    expect(executableSql).not.toMatch(/grant execute on function private\.handle_new_user\(\) to (public|anon|authenticated)/i);
-    expect(executableSql).not.toMatch(/\bdrop trigger\b/i);
-    expect(executableSql).not.toMatch(/\bdrop function\b/i);
+    expect(migrationSql).toMatch(
+      /revoke all on function private\.handle_new_user\(\) from public,\s*anon,\s*authenticated;/i
+    );
+    expect(migrationSql).not.toMatch(/grant execute on function private\.handle_new_user\(\) to (public|anon|authenticated)/i);
+    expect(migrationSql).not.toMatch(/\bdrop trigger\b/i);
+    expect(migrationSql).not.toMatch(/\bdrop function\b/i);
   });
 
-  it('applies least-privilege read-only grants to legacy public.module_registry while preserving its authenticated SELECT policy', () => {
-    expect(executableSql).toMatch(/to_regclass\('public\.module_registry'\)/i);
-    expect(executableSql).toMatch(/revoke all on table public\.module_registry from public,\s*anon;/i);
-    expect(executableSql).toMatch(
+  it('applies least-privilege read-only grants to legacy public.module_registry and tracks any newly added policy', () => {
+    expect(migrationSql).toMatch(/to_regclass\('public\.module_registry'\)/i);
+    expect(migrationSql).toMatch(/revoke all on table public\.module_registry from public,\s*anon;/i);
+    expect(migrationSql).toMatch(
       /revoke insert,\s*update,\s*delete,\s*truncate,\s*references,\s*trigger on table public\.module_registry from authenticated;/i
     );
-    expect(executableSql).toMatch(/grant select on table public\.module_registry to authenticated;/i);
-    expect(executableSql).toMatch(/grant select,\s*insert,\s*update,\s*delete on table public\.module_registry to service_role;/i);
-    expect(executableSql).toMatch(/alter table public\.module_registry enable row level security;/i);
-    expect(executableSql).not.toMatch(/drop policy/i);
+    expect(migrationSql).toMatch(/grant select on table public\.module_registry to authenticated;/i);
+    expect(migrationSql).toMatch(
+      /grant select,\s*insert,\s*update,\s*delete on table public\.module_registry to service_role;/i
+    );
+    expect(migrationSql).toMatch(/alter table public\.module_registry enable row level security;/i);
+    expect(migrationSql).toMatch(/set created_policy_name = 'legacy_module_registry_read_authenticated'/i);
+    expect(migrationSql).not.toMatch(/drop policy/i);
   });
 
-  it('restores pre-migration schema/function ACLs and full public.module_registry privileges for anon and authenticated without claiming unverified completeness', () => {
-    expect(executableSql).toMatch(/p\.prosecdef\s*=\s*true/i);
-    expect(executableSql).toMatch(/raise exception/i);
+  it('restores exact pre-migration ACLs, RLS state, and policies from snapshot without broad GRANT substitutes', () => {
+    // Must abort if snapshot is absent or empty (never fall back to broad static grants)
+    expect(rollbackSql).toMatch(/to_regclass\('private\._migration_0011_acl_snapshot'\) is null/i);
+    expect(rollbackSql).toMatch(/raise exception 'Migration 0011 rollback aborted/i);
+    expect(rollbackSql).not.toMatch(/grant all privileges on table public\.module_registry/i);
+    expect(rollbackSql).not.toMatch(/grant select on table public\.module_registry/i);
+    expect(rollbackSql).not.toMatch(/grant usage on schema private to public/i);
+    expect(rollbackSql).not.toMatch(/grant execute on function private\./i);
 
-    const rollbackRaw = fs.readFileSync(
-      path.resolve(
-        process.cwd(),
-        'supabase/rollback/0011_private_schema_and_legacy_registry_hardening.rollback.sql'
-      ),
-      'utf8'
-    );
-    const rollbackExec = rollbackRaw.replace(/--.*$/gm, '');
+    // Must revoke current non-owner grants dynamically and replay captured acl_entries (handling PUBLIC grantee_oid = 0)
+    expect(rollbackSql).toMatch(/revoke all on schema private from public;/i);
+    expect(rollbackSql).toMatch(/revoke all on function %s from public/i);
+    expect(rollbackSql).toMatch(/revoke all on table public\.module_registry from public;/i);
+    expect(rollbackSql).toMatch(/case when v_grantee_oid = 0 then 'public' else format\('%I',\s*v_grantee_name\) end/i);
+    expect(rollbackSql).toMatch(/grant %s on schema private to %s%s/i);
+    expect(rollbackSql).toMatch(/grant %s on function %s to %s%s/i);
+    expect(rollbackSql).toMatch(/grant %s on table public\.module_registry to %s%s/i);
 
-    // Must warn that rollback completeness depends on comparing against live pre-flight ACL snapshots
-    expect(rollbackRaw).toMatch(/pg_namespace\.nspacl/i);
-    expect(rollbackRaw).toMatch(/pg_proc\.proacl/i);
-    expect(rollbackRaw).toMatch(/pg_class\.relacl/i);
-    expect(rollbackRaw).toMatch(/relrowsecurity/i);
+    // Must restore exact RLS flags (enable/disable + force/no force) and policy state
+    expect(rollbackSql).toMatch(/drop policy if exists %I on public\.module_registry/i);
+    expect(rollbackSql).toMatch(/create policy %I on public\.module_registry as %s for %s to %s/i);
+    expect(rollbackSql).toMatch(/alter table public\.module_registry enable row level security;/i);
+    expect(rollbackSql).toMatch(/alter table public\.module_registry disable row level security;/i);
+    expect(rollbackSql).toMatch(/alter table public\.module_registry force row level security;/i);
+    expect(rollbackSql).toMatch(/alter table public\.module_registry no force row level security;/i);
+    expect(rollbackSql).toMatch(/drop table if exists private\._migration_0011_acl_snapshot;/i);
+    expect(rollbackSql).not.toMatch(/\bdrop trigger\b/i);
+    expect(rollbackSql).not.toMatch(/\bdrop function\b/i);
+  });
 
-    // Schema & function ACL restoration (must include PUBLIC, anon, authenticated, service_role)
-    expect(rollbackExec).toMatch(/grant usage on schema private to public,\s*anon,\s*authenticated,\s*service_role;/i);
-    expect(rollbackExec).toMatch(
-      /grant execute on function private\.is_workspace_member\(uuid\) to public,\s*anon,\s*authenticated,\s*service_role;/i
+  it('verifies PUBLIC privileges via aclexplode grantee OID 0 alongside anon, authenticated, and service_role checks', () => {
+    // Must check PUBLIC via aclexplode + grantee = 0 for schema, functions, and table
+    expect(verifySql).toMatch(/aclexplode\(coalesce\(n\.nspacl,\s*acldefault\('n',\s*n\.nspowner\)\)\)/i);
+    expect(verifySql).toMatch(/aclexplode\(coalesce\(p\.proacl,\s*acldefault\('f',\s*p\.proowner\)\)\)/i);
+    expect(verifySql).toMatch(/aclexplode\(coalesce\(c\.relacl,\s*acldefault\('r',\s*c\.relowner\)\)\)/i);
+    expect(verifySql).toMatch(/grantee\s*=\s*0/i);
+
+    // Must keep valid role-specific checks for anon, authenticated, service_role
+    expect(verifySql).toMatch(/has_schema_privilege\('anon',\s*'private',\s*'USAGE'\)/i);
+    expect(verifySql).toMatch(/has_schema_privilege\('authenticated',\s*'private',\s*'USAGE'\)/i);
+    expect(verifySql).toMatch(/has_schema_privilege\('service_role',\s*'private',\s*'USAGE'\)/i);
+
+    expect(verifySql).toMatch(
+      /has_function_privilege\('anon',\s*to_regprocedure\('private\.is_workspace_member\(uuid\)'\),\s*'EXECUTE'\)/i
     );
-    expect(rollbackExec).toMatch(
-      /grant execute on function private\.is_workspace_admin\(uuid\) to public,\s*anon,\s*authenticated,\s*service_role;/i
+    expect(verifySql).toMatch(
+      /has_function_privilege\('authenticated',\s*to_regprocedure\('private\.is_workspace_member\(uuid\)'\),\s*'EXECUTE'\)/i
     );
-    expect(rollbackExec).toMatch(
-      /grant execute on function private\.handle_new_user\(\) to public,\s*anon,\s*authenticated,\s*service_role;/i
+    expect(verifySql).toMatch(
+      /has_function_privilege\('service_role',\s*to_regprocedure\('private\.is_workspace_member\(uuid\)'\),\s*'EXECUTE'\)/i
     );
 
-    // Legacy public.module_registry MUST restore full table privileges (ALL PRIVILEGES, not SELECT-only)
-    expect(rollbackExec).toMatch(
-      /grant all privileges on table public\.module_registry to anon,\s*authenticated,\s*service_role;/i
+    expect(verifySql).toMatch(
+      /has_table_privilege\('anon',\s*to_regclass\('public\.module_registry'\),\s*'SELECT'\)/i
     );
-    expect(rollbackExec).not.toMatch(/grant select on table public\.module_registry/i);
-    expect(rollbackExec).toMatch(/drop policy if exists legacy_module_registry_read_authenticated on public\.module_registry;/i);
-    expect(rollbackExec).not.toMatch(/\bdrop trigger\b/i);
-    expect(rollbackExec).not.toMatch(/\bdrop function\b/i);
-
-    const verifySql = fs.readFileSync(
-      path.resolve(
-        process.cwd(),
-        'supabase/verification/0011_private_schema_and_legacy_registry_verify.sql'
-      ),
-      'utf8'
+    expect(verifySql).toMatch(
+      /has_table_privilege\('authenticated',\s*to_regclass\('public\.module_registry'\),\s*'SELECT'\)/i
     );
-    expect(verifySql).toMatch(/n\.nspacl/i);
-    expect(verifySql).toMatch(/p\.proacl/i);
-    expect(verifySql).toMatch(/p\.prosecdef/i);
-    expect(verifySql).toMatch(/c\.relacl/i);
+    expect(verifySql).toMatch(
+      /has_table_privilege\('service_role',\s*to_regclass\('public\.module_registry'\),\s*'SELECT'\)/i
+    );
     expect(verifySql).toMatch(/c\.relrowsecurity/i);
     expect(verifySql).toMatch(/from pg_trigger/i);
     expect(verifySql).toMatch(/from pg_policies/i);
-    expect(verifySql).toMatch(/has_schema_privilege\('public',\s*'private',\s*'USAGE'\)/i);
-    expect(verifySql).toMatch(/has_schema_privilege\('authenticated',\s*'private',\s*'USAGE'\)/i);
-    expect(verifySql).toMatch(/has_function_privilege\('authenticated',\s*'private\.is_workspace_member\(uuid\)',\s*'EXECUTE'\)/i);
-    expect(verifySql).toMatch(/table_name = 'module_registry'/i);
+  });
+
+  it('passes static PostgreSQL SQL pattern validation across all supabase SQL scripts', () => {
+    const sqlFiles = collectSqlFiles(SUPABASE_DIR);
+    expect(sqlFiles.length).toBeGreaterThanOrEqual(11);
+
+    for (const file of sqlFiles) {
+      const execSql = fs.readFileSync(file, 'utf8').replace(/--.*$/gm, '');
+      // PostgreSQL throws `role "public" does not exist` when passing 'public' to has_*_privilege()
+      expect(execSql, `Invalid has_*_privilege('public', ...) in ${file}`).not.toMatch(
+        /has_(?:schema|function|table|column|database|tablespace|type)_privilege\s*\(\s*'public'/i
+      );
+      // Never trust auth.jwt() -> user_metadata or query non-existent workspace_memberships
+      expect(execSql, `Unsafe user_metadata reference in ${file}`).not.toMatch(/user_metadata/i);
+      expect(execSql, `Non-existent workspace_memberships reference in ${file}`).not.toMatch(/workspace_memberships/i);
+      // Any jsonb_array_elements_text(...) table function alias used as scalar must define a column alias: as alias(col)
+      expect(execSql, `Missing column alias on jsonb_array_elements_text in ${file}`).not.toMatch(
+        /jsonb_array_elements_text\([^)]+\)\s+as\s+[a-z_][a-z0-9_]*\s*(?!\()/i
+      );
+    }
   });
 });
-
-
