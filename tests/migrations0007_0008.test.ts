@@ -49,16 +49,18 @@ describe('Migrations 0007 and 0008 static security & contract audit', () => {
       'integrations.external_records',
       'integrations.webhook_subscriptions',
       'integrations.audit_events',
+      'integrations.oauth_states',
     ]) {
       const pattern = new RegExp(`alter table ${table.replace('.', '\\.')} enable row level security`, 'i');
       expect(sql).toMatch(pattern);
     }
 
-    // Credential vault must have zero public/anon/authenticated grants
+    // Credential vault and OAuth states must have zero public/anon/authenticated grants
     expect(sql).toMatch(
-      /revoke all on table[\s\S]*integrations\.credential_vault[\s\S]*from public, anon, authenticated;/i
+      /revoke all on table[\s\S]*integrations\.credential_vault[\s\S]*integrations\.oauth_states[\s\S]*from public, anon, authenticated;/i
     );
     expect(sql).not.toMatch(/grant\s+[^;]*credential_vault/i);
+    expect(sql).not.toMatch(/grant\s+[^;]*oauth_states/i);
     expect(sql).toMatch(/connected_by = auth\.uid\(\)/i);
     expect(sql).toMatch(/actor_user_id is null or actor_user_id = auth\.uid\(\)/i);
 

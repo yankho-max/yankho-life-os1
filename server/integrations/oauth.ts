@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { IntegrationProviderId } from './types.ts';
 
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -16,10 +17,144 @@ export interface PendingOAuthState {
   expiresAt: number;
 }
 
+export class OAuthStatePersistenceError extends Error {
+  readonly statusCode: number;
+  constructor(message: string, statusCode = 503) {
+    super(message);
+    this.name = 'OAuthStatePersistenceError';
+    this.statusCode = statusCode;
+  }
+}
+
+export interface OAuthStateStore {
+  readonly persistenceMode: 'supabase' | 'memory';
+  saveState(state: string, record: PendingOAuthState): Promise<void>;
+  /**
+   * Atomically removes and returns the state entry so replays and concurrent
+   * callbacks can never consume the same OAuth state twice.
+   */
+  consumeState(state: string): Promise<PendingOAuthState | null>;
+}
+
 const g = globalThis as typeof globalThis & {
   __yankhoOAuthStates?: Map<string, PendingOAuthState>;
 };
 const pendingStates = (g.__yankhoOAuthStates ??= new Map());
+
+function pruneMemoryStates(nowMs: number) {
+  for (const [k, v] of pendingStates.entries()) {
+    if (v.expiresAt <= nowMs) pendingStates.delete(k);
+  }
+  while (pendingStates.size >= MAX_PENDING_STATES) {
+    const oldest = pendingStates.keys().next().value;
+    if (!oldest) break;
+    pendingStates.delete(oldest);
+  }
+}
+
+export class InMemoryOAuthStateStore implements OAuthStateStore {
+  readonly persistenceMode = 'memory' as const;
+
+  constructor(private readonly backing: Map<string, PendingOAuthState> = pendingStates) {}
+
+  async saveState(state: string, record: PendingOAuthState): Promise<void> {
+    if (this.backing === pendingStates) {
+      pruneMemoryStates(Date.now());
+    }
+    this.backing.set(state, { ...record });
+  }
+
+  async consumeState(state: string): Promise<PendingOAuthState | null> {
+    const entry = this.backing.get(state);
+    if (!entry) return null;
+    this.backing.delete(state);
+    return entry;
+  }
+}
+
+export class SupabaseOAuthStateStore implements OAuthStateStore {
+  readonly persistenceMode = 'supabase' as const;
+
+  constructor(private readonly client: SupabaseClient) {}
+
+  async saveState(state: string, record: PendingOAuthState): Promise<void> {
+    const { error } = await this.client
+      .schema('integrations')
+      .from('oauth_states')
+      .insert({
+        state,
+        nonce_hash: record.nonceHash,
+        code_verifier: record.codeVerifier,
+        provider_id: record.providerId,
+        workspace_id: record.workspaceId,
+        user_id: record.userId,
+        include_write_scope: record.includeWriteScope,
+        expires_at: new Date(record.expiresAt).toISOString(),
+      });
+    if (error) {
+      throw new OAuthStatePersistenceError(
+        `Failed to persist OAuth state in Supabase: ${error.message}`
+      );
+    }
+  }
+
+  async consumeState(state: string): Promise<PendingOAuthState | null> {
+    const { data, error } = await this.client
+      .schema('integrations')
+      .from('oauth_states')
+      .delete()
+      .eq('state', state)
+      .select('*')
+      .limit(1);
+    if (error) {
+      throw new OAuthStatePersistenceError(
+        `Failed to consume OAuth state from Supabase: ${error.message}`
+      );
+    }
+    const row = Array.isArray(data) ? (data[0] as Record<string, unknown> | undefined) : undefined;
+    if (!row) return null;
+    return {
+      nonceHash: String(row.nonce_hash),
+      codeVerifier: String(row.code_verifier),
+      providerId: String(row.provider_id) as IntegrationProviderId,
+      workspaceId: String(row.workspace_id),
+      userId: String(row.user_id),
+      includeWriteScope: Boolean(row.include_write_scope),
+      expiresAt: Date.parse(String(row.expires_at)),
+    };
+  }
+}
+
+let cachedOAuthStateStore: OAuthStateStore | null = null;
+
+export function getOAuthStateStore(): OAuthStateStore {
+  if (cachedOAuthStateStore) return cachedOAuthStateStore;
+
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (url && serviceKey) {
+    const client = createClient(url, serviceKey, {
+      auth: { autoRefreshToken: false, persistSession: false },
+    });
+    cachedOAuthStateStore = new SupabaseOAuthStateStore(client);
+    return cachedOAuthStateStore;
+  }
+
+  if (isProd) {
+    throw new OAuthStatePersistenceError(
+      'Supabase OAuth state persistence is required in production. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.'
+    );
+  }
+
+  cachedOAuthStateStore = new InMemoryOAuthStateStore();
+  return cachedOAuthStateStore;
+}
+
+export function resetOAuthStateStoreForTests(): void {
+  cachedOAuthStateStore = null;
+}
 
 export function getAppUrl(): string {
   const raw = (process.env.APP_URL || 'http://localhost:3000').trim();
@@ -52,28 +187,18 @@ export function generatePkcePair(): { codeVerifier: string; codeChallenge: strin
   return { codeVerifier, codeChallenge };
 }
 
-export function createOAuthState(input: {
+function buildOAuthStateRecord(input: {
   providerId: IntegrationProviderId;
   workspaceId: string;
   userId: string;
   includeWriteScope: boolean;
   nowMs?: number;
-}): { state: string; nonce: string; codeVerifier: string; codeChallenge: string } {
+}) {
   const now = input.nowMs ?? Date.now();
-  for (const [k, v] of pendingStates.entries()) {
-    if (v.expiresAt <= now) pendingStates.delete(k);
-  }
-  while (pendingStates.size >= MAX_PENDING_STATES) {
-    const oldest = pendingStates.keys().next().value;
-    if (!oldest) break;
-    pendingStates.delete(oldest);
-  }
-
   const state = crypto.randomBytes(32).toString('hex');
   const nonce = crypto.randomBytes(32).toString('hex');
   const { codeVerifier, codeChallenge } = generatePkcePair();
-
-  pendingStates.set(state, {
+  const record: PendingOAuthState = {
     nonceHash: sha256Hex(nonce),
     codeVerifier,
     providerId: input.providerId,
@@ -81,25 +206,17 @@ export function createOAuthState(input: {
     userId: input.userId,
     includeWriteScope: input.includeWriteScope,
     expiresAt: now + STATE_TTL_MS,
-  });
-
-  return { state, nonce, codeVerifier, codeChallenge };
+  };
+  return { state, nonce, codeVerifier, codeChallenge, record, now };
 }
 
-/**
- * Single-use state consumption bound to the browser's HttpOnly nonce cookie.
- * Uses constant-time digest comparison to resist Login CSRF (RFC 6749 §10.12).
- */
-export function consumeOAuthState(
-  incomingState: string | undefined,
-  cookieNonce: string | undefined,
-  nowMs = Date.now()
+function verifyConsumedOAuthState(
+  entry: PendingOAuthState | null,
+  cookieNonce: string,
+  nowMs: number
 ): PendingOAuthState | null {
-  if (!incomingState || !cookieNonce) return null;
-  const entry = pendingStates.get(incomingState);
   if (!entry) return null;
-  pendingStates.delete(incomingState); // Single-use strictly enforced
-  if (entry.expiresAt <= nowMs) return null;
+  if (!Number.isFinite(entry.expiresAt) || entry.expiresAt <= nowMs) return null;
 
   const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');
   const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
@@ -107,6 +224,70 @@ export function consumeOAuthState(
     return null;
   }
   return entry;
+}
+
+/**
+ * Persistent async OAuth state creation (uses Supabase in production).
+ */
+export async function createOAuthStateRecord(
+  input: {
+    providerId: IntegrationProviderId;
+    workspaceId: string;
+    userId: string;
+    includeWriteScope: boolean;
+    nowMs?: number;
+  },
+  store: OAuthStateStore = getOAuthStateStore()
+): Promise<{ state: string; nonce: string; codeVerifier: string; codeChallenge: string }> {
+  const { state, nonce, codeVerifier, codeChallenge, record } = buildOAuthStateRecord(input);
+  await store.saveState(state, record);
+  return { state, nonce, codeVerifier, codeChallenge };
+}
+
+/**
+ * Persistent async single-use state consumption bound to the browser's HttpOnly nonce cookie.
+ * Uses constant-time digest comparison to resist Login CSRF (RFC 6749 §10.12).
+ */
+export async function consumeOAuthStateRecord(
+  incomingState: string | undefined,
+  cookieNonce: string | undefined,
+  store: OAuthStateStore = getOAuthStateStore(),
+  nowMs = Date.now()
+): Promise<PendingOAuthState | null> {
+  if (!incomingState || !cookieNonce) return null;
+  const entry = await store.consumeState(incomingState);
+  return verifyConsumedOAuthState(entry, cookieNonce, nowMs);
+}
+
+/**
+ * Synchronous in-memory helper retained strictly for unit tests / non-production tooling.
+ */
+export function createOAuthState(input: {
+  providerId: IntegrationProviderId;
+  workspaceId: string;
+  userId: string;
+  includeWriteScope: boolean;
+  nowMs?: number;
+}): { state: string; nonce: string; codeVerifier: string; codeChallenge: string } {
+  const { state, nonce, codeVerifier, codeChallenge, record, now } = buildOAuthStateRecord(input);
+  pruneMemoryStates(now);
+  pendingStates.set(state, record);
+  return { state, nonce, codeVerifier, codeChallenge };
+}
+
+/**
+ * Synchronous in-memory single-use helper retained strictly for unit tests / non-production tooling.
+ */
+export function consumeOAuthState(
+  incomingState: string | undefined,
+  cookieNonce: string | undefined,
+  nowMs = Date.now()
+): PendingOAuthState | null {
+  if (!incomingState || !cookieNonce) return null;
+  const entry = pendingStates.get(incomingState) ?? null;
+  if (!entry) return null;
+  pendingStates.delete(incomingState);
+  return verifyConsumedOAuthState(entry, cookieNonce, nowMs);
 }
 
 export function parseCookieHeader(header: string | undefined): Record<string, string> {

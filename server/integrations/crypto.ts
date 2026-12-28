@@ -4,12 +4,26 @@ let ephemeralDevKey: Buffer | null = null;
 
 function resolveEncryptionKey(): Buffer {
   const raw = (process.env.CREDENTIAL_ENCRYPTION_KEY || '').trim();
+  const isProd = process.env.NODE_ENV === 'production';
+
   if (raw) {
     if (/^[0-9a-f]{64}$/i.test(raw)) {
       return Buffer.from(raw, 'hex');
     }
+    if (isProd && raw.length < 32) {
+      throw new Error(
+        'CREDENTIAL_ENCRYPTION_KEY must be a 64-character hex string or at least 32 characters in production.'
+      );
+    }
     return crypto.createHash('sha256').update(raw, 'utf8').digest();
   }
+
+  if (isProd) {
+    throw new Error(
+      'CREDENTIAL_ENCRYPTION_KEY is required in production for OAuth credential encryption.'
+    );
+  }
+
   if (!ephemeralDevKey) {
     ephemeralDevKey = crypto.randomBytes(32);
   }
@@ -17,7 +31,10 @@ function resolveEncryptionKey(): Buffer {
 }
 
 export function isEncryptionKeyConfigured(): boolean {
-  return Boolean((process.env.CREDENTIAL_ENCRYPTION_KEY || '').trim());
+  const raw = (process.env.CREDENTIAL_ENCRYPTION_KEY || '').trim();
+  if (!raw) return false;
+  if (/^[0-9a-f]{64}$/i.test(raw)) return true;
+  return process.env.NODE_ENV !== 'production' || raw.length >= 32;
 }
 
 export interface EncryptedTokenPayload {

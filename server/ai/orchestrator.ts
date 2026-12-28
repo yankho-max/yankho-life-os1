@@ -88,6 +88,7 @@ export async function runOrchestratorTurn(
   const identity = await repo.getIdentity(principal.workspaceId);
   const contextBundle = await buildUnifiedContext({
     workspaceId: principal.workspaceId,
+    userId: principal.userId,
     snapshot: req.contextSnapshot,
     jamesRepo: repo,
   });

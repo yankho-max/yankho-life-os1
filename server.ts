@@ -11,6 +11,7 @@ import { createJamesRouter } from './server/james/routes.ts';
 import { verifySupabaseWorkspaceAuth, type RequestAuthenticator } from './server/security/auth.ts';
 import type { JamesRepository } from './server/james/store.ts';
 import type { IntegrationsStore } from './server/integrations/vault.ts';
+import type { OAuthStateStore } from './server/integrations/oauth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,6 +51,7 @@ export interface CreateAppOptions {
   ) => Promise<ChatTurnResponse>;
   jamesRepo?: JamesRepository;
   integrationsStore?: IntegrationsStore;
+  oauthStateStore?: OAuthStateStore;
   executeTool?: typeof executeApprovedToolCall;
 }
 
@@ -95,12 +97,16 @@ export function createApiApp(options: CreateAppOptions = {}) {
   // External Integrations Centre API
   app.use(
     '/api/integrations',
-    createIntegrationsRouter({ authenticate, store: options.integrationsStore })
+    createIntegrationsRouter({
+      authenticate,
+      store: options.integrationsStore,
+      oauthStateStore: options.oauthStateStore,
+    })
   );
 
   // Shared OAuth 2.0 callback (both with and without trailing slash)
   app.get(['/auth/callback', '/auth/callback/'], (req, res) => {
-    void handleOAuthCallback(req, res, options.integrationsStore);
+    void handleOAuthCallback(req, res, options.integrationsStore, options.oauthStateStore);
   });
 
   app.post('/api/ai/chat', async (req, res) => {
@@ -179,81 +185,87 @@ export function createApiApp(options: CreateAppOptions = {}) {
   // Server-enforced confirmation + real execution gate for sensitive / state-changing AI actions
   // Clearly distinguishes Proposed -> Approved -> Executed / Failed
   app.post('/api/ai/confirm', async (req, res) => {
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : '';
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : '';
 
-    const auth = await authenticate({
-      authorizationHeader: req.headers.authorization,
-      workspaceId,
-    });
-    if (!auth.ok) {
-      res.status(auth.status).json({ error: auth.error });
-      return;
-    }
+      const auth = await authenticate({
+        authorizationHeader: req.headers.authorization,
+        workspaceId,
+      });
+      if (!auth.ok) {
+        res.status(auth.status).json({ error: auth.error });
+        return;
+      }
 
-    const confirmationId = typeof body.confirmationId === 'string' ? body.confirmationId.trim() : '';
-    const signature = typeof body.signature === 'string' ? body.signature.trim() : '';
-    const decision = body.decision === 'approve' || body.decision === 'reject' ? body.decision : null;
+      const confirmationId = typeof body.confirmationId === 'string' ? body.confirmationId.trim() : '';
+      const signature = typeof body.signature === 'string' ? body.signature.trim() : '';
+      const decision = body.decision === 'approve' || body.decision === 'reject' ? body.decision : null;
 
-    if (!confirmationId || !signature || !decision) {
-      res.status(400).json({ error: 'confirmationId, signature, and decision (approve|reject) are required.' });
-      return;
-    }
+      if (!confirmationId || !signature || !decision) {
+        res.status(400).json({ error: 'confirmationId, signature, and decision (approve|reject) are required.' });
+        return;
+      }
 
-    const resolved = await resolveConfirmationToken(
-      {
-        confirmationId,
-        signature,
-        userId: auth.principal.userId,
-        workspaceId: auth.principal.workspaceId,
-        role: auth.principal.role,
-        decision,
-      },
-      options.jamesRepo
-    );
+      const resolved = await resolveConfirmationToken(
+        {
+          confirmationId,
+          signature,
+          userId: auth.principal.userId,
+          workspaceId: auth.principal.workspaceId,
+          role: auth.principal.role,
+          decision,
+        },
+        options.jamesRepo
+      );
 
-    if (!resolved.ok) {
-      res.status(resolved.statusCode).json({ error: resolved.error });
-      return;
-    }
+      if (!resolved.ok) {
+        res.status(resolved.statusCode).json({ error: resolved.error });
+        return;
+      }
 
-    if (resolved.status === 'rejected') {
+      if (resolved.status === 'rejected') {
+        res.json({
+          status: 'rejected',
+          executed: false,
+          executionStatus: 'not_executed',
+          executionResult: null,
+          executionError: null,
+          confirmationId: resolved.confirmationId,
+          toolName: resolved.toolName,
+          arguments: resolved.arguments,
+          sensitivity: resolved.sensitivity,
+          resolvedAt: resolved.resolvedAt,
+          executedAt: null,
+        });
+        return;
+      }
+
+      const outcome = await executeTool({
+        record: resolved.record,
+        authorizationHeader: req.headers.authorization,
+        jamesRepo: options.jamesRepo,
+        integrationsStore: options.integrationsStore,
+      });
+
       res.json({
-        status: 'rejected',
-        executed: false,
-        executionStatus: 'not_executed',
-        executionResult: null,
-        executionError: null,
+        status: 'approved',
+        executed: outcome.executed,
+        executionStatus: outcome.executionStatus,
+        executionResult: outcome.result,
+        executionError: outcome.error,
         confirmationId: resolved.confirmationId,
         toolName: resolved.toolName,
         arguments: resolved.arguments,
         sensitivity: resolved.sensitivity,
         resolvedAt: resolved.resolvedAt,
-        executedAt: null,
+        executedAt: outcome.executedAt,
       });
-      return;
+    } catch (error) {
+      const status = (error as { statusCode?: number }).statusCode ?? 500;
+      const message = error instanceof Error ? error.message : 'Unexpected server error.';
+      res.status(status).json({ error: message });
     }
-
-    const outcome = await executeTool({
-      record: resolved.record,
-      authorizationHeader: req.headers.authorization,
-      jamesRepo: options.jamesRepo,
-      integrationsStore: options.integrationsStore,
-    });
-
-    res.json({
-      status: 'approved',
-      executed: outcome.executed,
-      executionStatus: outcome.executionStatus,
-      executionResult: outcome.result,
-      executionError: outcome.error,
-      confirmationId: resolved.confirmationId,
-      toolName: resolved.toolName,
-      arguments: resolved.arguments,
-      sensitivity: resolved.sensitivity,
-      resolvedAt: resolved.resolvedAt,
-      executedAt: outcome.executedAt,
-    });
   });
 
   return app;

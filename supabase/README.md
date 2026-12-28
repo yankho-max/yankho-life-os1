@@ -54,8 +54,8 @@ Custom-schema tables (`0003`–`0005`):
    - Creates `james` schema (`identities`, `memories`, `agent_runs`, `decisions`) with RLS enabled on every table: `identities` readable by members / writable by `owner`/`admin`; `memories`, `agent_runs`, and `decisions` strictly owner-only (`created_by = auth.uid()` / `user_id = auth.uid()`).
    - Extends `intelligence.pending_confirmations` with execution tracking columns (`agent_run_id`, `arguments_hash`, `signature_mac`, `required_roles`, `expires_at`, `execution_status`, `execution_result`, `execution_error`, `executed_at`) and locks `authenticated` `UPDATE` to `(status, resolved_at)` only.
 6. **`0008_integrations_and_context.sql`** *(pending live apply)*:
-   - Creates `integrations` schema (`providers` seeded with 6 providers, `connections`, `credential_vault`, `permission_grants`, `sync_cursors`, `sync_history`, `external_records`, `webhook_subscriptions`, append-only `audit_events`) with RLS enabled on every table.
-   - `integrations.credential_vault` has **zero `public`/`anon`/`authenticated` grants** (strictly server-side `service_role` only).
+   - Creates `integrations` schema (`providers` seeded with 6 providers, `connections`, `credential_vault`, `permission_grants`, `sync_cursors`, `sync_history`, `external_records`, `webhook_subscriptions`, append-only `audit_events`, and persistent single-use `oauth_states`) with RLS enabled on every table.
+   - `integrations.credential_vault` and `integrations.oauth_states` have **zero `public`/`anon`/`authenticated` grants** (strictly server-side `service_role` only).
    - `connections`, `permission_grants`, `sync_cursors`, `sync_history`, `external_records`, and `webhook_subscriptions` `SELECT` policies restrict access to `owner`/`admin` or the user recorded in `connected_by`, and `audit_events` `INSERT` checks `actor_user_id`.
 7. **`0009_activity_capture_and_timers.sql`** *(hardened · pending live apply)*:
    - Creates `activity` schema (`records`, append-only `revisions`, `preferences`) with pre-flight dependency checks (`public.workspaces`, `auth.users`, `core.is_workspace_member(uuid)`, `core.set_updated_at()`).

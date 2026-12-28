@@ -191,6 +191,21 @@ create table if not exists integrations.audit_events (
 
 create index if not exists idx_int_audit_ws_time on integrations.audit_events (workspace_id, created_at desc);
 
+-- 10. Persistent single-use OAuth 2.0 + PKCE state records (SERVICE-ROLE ONLY — ZERO browser client access)
+create table if not exists integrations.oauth_states (
+  state text primary key,
+  nonce_hash text not null,
+  code_verifier text not null,
+  provider_id text not null references integrations.providers(id) on delete restrict,
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  include_write_scope boolean not null default false,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default timezone('utc', now())
+);
+
+create index if not exists idx_int_oauth_states_expires on integrations.oauth_states (expires_at);
+
 -- Least-privilege table grants
 revoke all on table
   integrations.providers,
@@ -201,7 +216,8 @@ revoke all on table
   integrations.sync_history,
   integrations.external_records,
   integrations.webhook_subscriptions,
-  integrations.audit_events
+  integrations.audit_events,
+  integrations.oauth_states
 from public, anon, authenticated;
 
 -- Browser clients: read providers, manage connection metadata/permissions/records strictly scoped to workspace
@@ -210,7 +226,7 @@ grant select, insert, update, delete on table integrations.connections to authen
 grant select, insert, update, delete on table integrations.permission_grants to authenticated;
 grant select on table integrations.sync_cursors, integrations.sync_history, integrations.external_records, integrations.webhook_subscriptions to authenticated;
 grant select, insert on table integrations.audit_events to authenticated;
--- NOTE: NO grants whatsoever on integrations.credential_vault for public, anon, or authenticated!
+-- NOTE: NO grants whatsoever on integrations.credential_vault or integrations.oauth_states for public, anon, or authenticated!
 
 alter table integrations.providers enable row level security;
 alter table integrations.connections enable row level security;
@@ -221,6 +237,7 @@ alter table integrations.sync_history enable row level security;
 alter table integrations.external_records enable row level security;
 alter table integrations.webhook_subscriptions enable row level security;
 alter table integrations.audit_events enable row level security;
+alter table integrations.oauth_states enable row level security;
 
 drop policy if exists int_providers_read on integrations.providers;
 create policy int_providers_read on integrations.providers for select to authenticated using (true);

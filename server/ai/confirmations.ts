@@ -3,10 +3,25 @@ import { getJamesRepository, type JamesRepository } from '../james/store.ts';
 import type { PersistentConfirmationRecord } from '../james/types.ts';
 import type { ToolSensitivity } from './types.ts';
 
-const SIGNING_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+let ephemeralDevSecret: string | null = null;
+
+function getSigningSecret(): string {
+  const configured = (process.env.SESSION_SECRET || '').trim();
+  if (configured.length >= 16) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    const err = new Error(
+      'SESSION_SECRET (minimum 16 characters) is required in production to sign persistent confirmations across restarts.'
+    );
+    (err as Error & { statusCode?: number }).statusCode = 503;
+    throw err;
+  }
+  if (!ephemeralDevSecret) {
+    ephemeralDevSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralDevSecret;
+}
 
 const TTL_MS = 15 * 60 * 1000;
 
@@ -30,7 +45,7 @@ function signConfirmation(input: {
     input.argumentsHash,
     String(input.expiresAtMs),
   ].join('|');
-  return crypto.createHmac('sha256', SIGNING_SECRET).update(payload).digest('hex');
+  return crypto.createHmac('sha256', getSigningSecret()).update(payload).digest('hex');
 }
 
 export function requiredRolesForTool(toolName: string): string[] {

@@ -12,6 +12,7 @@ import { getIntegrationsStore, type IntegrationsStore } from '../integrations/va
  */
 export async function buildUnifiedContext(params: {
   workspaceId: string;
+  userId?: string;
   snapshot?: Record<string, unknown>;
   jamesRepo?: JamesRepository;
   integrationsStore?: IntegrationsStore;
@@ -24,8 +25,11 @@ export async function buildUnifiedContext(params: {
   let lifeOsRecords = 0;
   let derivedMetrics = 0;
 
-  // 1. Approved James memories ONLY (proposed/rejected/archived memories are strictly excluded)
-  const approvedMemories = await jamesRepo.listMemories(params.workspaceId, { status: 'approved' });
+  // 1. Approved James memories ONLY (proposed/rejected/archived memories and other users' private memories are strictly excluded)
+  const approvedMemories = await jamesRepo.listMemories(params.workspaceId, {
+    userId: params.userId,
+    status: 'approved',
+  });
   for (const mem of approvedMemories.slice(0, 25)) {
     items.push({
       id: `mem:${mem.id}`,

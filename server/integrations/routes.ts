@@ -9,12 +9,14 @@ import {
 import { isEncryptionKeyConfigured } from './crypto.ts';
 import {
   STATE_COOKIE_NAME,
-  consumeOAuthState,
-  createOAuthState,
+  consumeOAuthStateRecord,
+  createOAuthStateRecord,
   getAppUrl,
   getOAuthRedirectUri,
+  isAllowedRequestOrigin,
   parseCookieHeader,
   renderOAuthCallbackHtml,
+  type OAuthStateStore,
 } from './oauth.ts';
 import {
   PROVIDER_REGISTRY,
@@ -34,9 +36,23 @@ const STATE_COOKIE_OPTIONS = {
   path: '/auth/callback',
 };
 
+function isWorkspaceAdmin(role: string): boolean {
+  return role === 'owner' || role === 'admin';
+}
+
+function sendRouteError(res: express.Response, err: unknown, fallbackMessage: string) {
+  const status =
+    typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+      ? (err as { statusCode: number }).statusCode
+      : 500;
+  const message = err instanceof Error ? err.message : fallbackMessage;
+  res.status(status).json({ error: message });
+}
+
 export function createIntegrationsRouter(params: {
   authenticate: RequestAuthenticator;
   store?: IntegrationsStore;
+  oauthStateStore?: OAuthStateStore;
 }) {
   const router = express.Router();
   const store = () => params.store ?? getIntegrationsStore();
@@ -60,214 +76,258 @@ export function createIntegrationsRouter(params: {
 
   // List all 6 providers + real connection metadata (NEVER returns tokens or secrets)
   router.get('/', async (req, res) => {
-    const principal = await authRequest(req, res);
-    if (!principal) return;
-    const connections = await store().listConnections(principal.workspaceId);
-    const history = await store().listSyncHistory(principal.workspaceId, 20);
+    try {
+      const principal = await authRequest(req, res);
+      if (!principal) return;
+      const allConnections = await store().listConnections(principal.workspaceId);
+      const visibleConnections = isWorkspaceAdmin(principal.role)
+        ? allConnections
+        : allConnections.filter((c) => c.connectedBy === principal.userId);
+      const visibleConnIds = new Set(visibleConnections.map((c) => c.id));
+      const allHistory = await store().listSyncHistory(principal.workspaceId, 20);
+      const history = isWorkspaceAdmin(principal.role)
+        ? allHistory
+        : allHistory.filter((h) => visibleConnIds.has(h.connectionId));
 
-    const providers = await Promise.all(
-      PROVIDER_REGISTRY.map(async (def) => {
-        const conn = connections.find((c) => c.providerId === def.id) ?? null;
-        const grants = conn ? await store().listPermissionGrants(conn.id) : [];
-        const cursor = conn ? await store().getSyncCursor(conn.id, 'primary') : null;
-        return {
-          ...def,
-          credentialsConfigured: isProviderConfigured(def.id),
-          connection: conn,
-          permissionGrants: grants,
-          syncCursor: cursor
-            ? {
-                resourceKey: cursor.resourceKey,
-                hasCursor: Boolean(cursor.cursorValue),
-                lastSyncedAt: cursor.lastSyncedAt,
-                lastStatus: cursor.lastStatus,
-                retryCount: cursor.retryCount,
-              }
-            : null,
-        };
-      })
-    );
+      const providers = await Promise.all(
+        PROVIDER_REGISTRY.map(async (def) => {
+          const conn = visibleConnections.find((c) => c.providerId === def.id) ?? null;
+          const grants = conn ? await store().listPermissionGrants(conn.id) : [];
+          const cursor = conn ? await store().getSyncCursor(conn.id, 'primary') : null;
+          return {
+            ...def,
+            credentialsConfigured: isProviderConfigured(def.id),
+            connection: conn,
+            permissionGrants: grants,
+            syncCursor: cursor
+              ? {
+                  resourceKey: cursor.resourceKey,
+                  hasCursor: Boolean(cursor.cursorValue),
+                  lastSyncedAt: cursor.lastSyncedAt,
+                  lastStatus: cursor.lastStatus,
+                  retryCount: cursor.retryCount,
+                }
+              : null,
+          };
+        })
+      );
 
-    res.json({
-      persistenceMode: store().persistenceMode,
-      encryptionKeyConfigured: isEncryptionKeyConfigured(),
-      appUrl: getAppUrl(),
-      callbackUrl: getOAuthRedirectUri(),
-      providers,
-      syncHistory: history,
-    });
+      res.json({
+        persistenceMode: store().persistenceMode,
+        encryptionKeyConfigured: isEncryptionKeyConfigured(),
+        appUrl: getAppUrl(),
+        callbackUrl: getOAuthRedirectUri(),
+        providers,
+        syncHistory: history,
+      });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to load integrations.');
+    }
   });
 
   // Start OAuth 2.0 + PKCE flow (returns direct provider URL for popup)
   router.post('/:provider/connect', async (req, res) => {
-    const principal = await authRequest(req, res);
-    if (!principal) return;
-    if (principal.role !== 'owner' && principal.role !== 'admin') {
-      res.status(403).json({ error: 'Only workspace owners or admins can connect external providers.' });
-      return;
-    }
+    try {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      if (origin && !isAllowedRequestOrigin(origin)) {
+        res.status(403).json({ error: 'Cross-origin integration connect request rejected.' });
+        return;
+      }
 
-    const providerId = String(req.params.provider) as IntegrationProviderId;
-    const def = getProviderDefinition(providerId);
-    if (!def) {
-      res.status(404).json({ error: `Unknown integration provider "${providerId}".` });
-      return;
-    }
-    if (def.implementationStatus !== 'implemented') {
-      res.status(501).json({
-        error: `${def.displayName} is registered in the architecture as planned and is not yet enabled.`,
+      const principal = await authRequest(req, res);
+      if (!principal) return;
+      if (!isWorkspaceAdmin(principal.role)) {
+        res.status(403).json({ error: 'Only workspace owners or admins can connect external providers.' });
+        return;
+      }
+
+      const providerId = String(req.params.provider) as IntegrationProviderId;
+      const def = getProviderDefinition(providerId);
+      if (!def) {
+        res.status(404).json({ error: `Unknown integration provider "${providerId}".` });
+        return;
+      }
+      if (def.implementationStatus !== 'implemented') {
+        res.status(501).json({
+          error: `${def.displayName} is registered in the architecture as planned and is not yet enabled.`,
+        });
+        return;
+      }
+      if (!isProviderConfigured(providerId)) {
+        res.status(503).json({
+          error: `${def.displayName} server credentials (${def.clientIdEnvVar}, ${def.clientSecretEnvVar}) are not configured in Settings → Secrets.`,
+        });
+        return;
+      }
+
+      const includeWriteScope = Boolean((req.body as { includeWriteScope?: boolean })?.includeWriteScope);
+      const { state, nonce, codeChallenge } = await createOAuthStateRecord(
+        {
+          providerId,
+          workspaceId: principal.workspaceId,
+          userId: principal.userId,
+          includeWriteScope,
+        },
+        params.oauthStateStore
+      );
+
+      res.cookie(STATE_COOKIE_NAME, nonce, {
+        ...STATE_COOKIE_OPTIONS,
+        maxAge: 10 * 60 * 1000,
       });
-      return;
+
+      if (providerId === 'google_calendar') {
+        const url = buildGoogleCalendarAuthUrl({ state, codeChallenge, includeWriteScope });
+        res.json({ url, callbackUrl: getOAuthRedirectUri() });
+        return;
+      }
+
+      res.status(501).json({ error: `OAuth builder not implemented for ${providerId}.` });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to initialize OAuth connection.');
     }
-    if (!isProviderConfigured(providerId)) {
-      res.status(503).json({
-        error: `${def.displayName} server credentials (${def.clientIdEnvVar}, ${def.clientSecretEnvVar}) are not configured in Settings → Secrets.`,
-      });
-      return;
-    }
-
-    const includeWriteScope = Boolean((req.body as { includeWriteScope?: boolean })?.includeWriteScope);
-    const { state, nonce, codeChallenge } = createOAuthState({
-      providerId,
-      workspaceId: principal.workspaceId,
-      userId: principal.userId,
-      includeWriteScope,
-    });
-
-    res.cookie(STATE_COOKIE_NAME, nonce, {
-      ...STATE_COOKIE_OPTIONS,
-      maxAge: 10 * 60 * 1000,
-    });
-
-    if (providerId === 'google_calendar') {
-      const url = buildGoogleCalendarAuthUrl({ state, codeChallenge, includeWriteScope });
-      res.json({ url, callbackUrl: getOAuthRedirectUri() });
-      return;
-    }
-
-    res.status(501).json({ error: `OAuth builder not implemented for ${providerId}.` });
   });
 
-  // Disconnect: revoke token upstream, wipe encrypted vault, purge external records if requested
+  // Disconnect: revoke token upstream (best-effort), wipe encrypted vault, purge external records if requested
   router.post('/:provider/disconnect', async (req, res) => {
-    const principal = await authRequest(req, res);
-    if (!principal) return;
-    if (principal.role !== 'owner' && principal.role !== 'admin') {
-      res.status(403).json({ error: 'Only workspace owners or admins can disconnect providers.' });
-      return;
-    }
+    try {
+      const principal = await authRequest(req, res);
+      if (!principal) return;
+      if (!isWorkspaceAdmin(principal.role)) {
+        res.status(403).json({ error: 'Only workspace owners or admins can disconnect providers.' });
+        return;
+      }
 
-    const providerId = String(req.params.provider) as IntegrationProviderId;
-    const conn = await store().getConnection(principal.workspaceId, providerId);
-    if (!conn) {
-      res.status(404).json({ error: 'Provider is not connected.' });
-      return;
-    }
+      const providerId = String(req.params.provider) as IntegrationProviderId;
+      const conn = await store().getConnection(principal.workspaceId, providerId);
+      if (!conn) {
+        res.status(404).json({ error: 'Provider is not connected.' });
+        return;
+      }
 
-    const tokens = await store().getDecryptedTokens(conn.id);
-    if (tokens && providerId === 'google_calendar') {
-      await revokeGoogleToken(tokens.refreshToken ?? tokens.accessToken);
-    }
-    await store().deleteVaultEntry(conn.id);
+      let revokedUpstream = false;
+      const tokens = await store().getDecryptedTokens(conn.id);
+      if (tokens && providerId === 'google_calendar') {
+        try {
+          revokedUpstream = await revokeGoogleToken(tokens.refreshToken ?? tokens.accessToken);
+        } catch {
+          revokedUpstream = false;
+        }
+      }
+      await store().deleteVaultEntry(conn.id);
 
-    const purgeRecords = Boolean((req.body as { purgeRecords?: boolean })?.purgeRecords);
-    if (purgeRecords) {
-      await store().clearExternalRecordsForConnection(conn.id);
-    }
+      const purgeRecords = Boolean((req.body as { purgeRecords?: boolean })?.purgeRecords);
+      if (purgeRecords) {
+        await store().clearExternalRecordsForConnection(conn.id);
+      }
 
-    await store().upsertConnection({
-      ...conn,
-      status: 'disconnected',
-      grantedScopes: [],
-      writeEnabled: false,
-      healthStatus: 'unknown',
-      lastError: null,
-    });
-    await store().logAudit({
-      workspaceId: principal.workspaceId,
-      connectionId: conn.id,
-      providerId,
-      actorUserId: principal.userId,
-      action: 'disconnected',
-      summary: `Disconnected ${providerId}${purgeRecords ? ' and purged synced records' : ''}.`,
-    });
-    res.json({ ok: true });
+      await store().upsertConnection({
+        ...conn,
+        status: 'disconnected',
+        grantedScopes: [],
+        writeEnabled: false,
+        healthStatus: 'unknown',
+        lastError: null,
+      });
+      await store().logAudit({
+        workspaceId: principal.workspaceId,
+        connectionId: conn.id,
+        providerId,
+        actorUserId: principal.userId,
+        action: 'disconnected',
+        summary: `Disconnected ${providerId}${purgeRecords ? ' and purged synced records' : ''} (upstreamRevoked=${revokedUpstream}).`,
+      });
+      res.json({ ok: true, revokedUpstream });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to disconnect provider.');
+    }
   });
 
   // Independent read/write/sync/retention permission toggles
   router.patch('/:provider/permissions', async (req, res) => {
-    const principal = await authRequest(req, res);
-    if (!principal) return;
-    if (principal.role !== 'owner' && principal.role !== 'admin') {
-      res.status(403).json({ error: 'Only workspace owners or admins can modify integration permissions.' });
-      return;
-    }
-    const providerId = String(req.params.provider) as IntegrationProviderId;
-    const def = getProviderDefinition(providerId);
-    const conn = await store().getConnection(principal.workspaceId, providerId);
-    if (!def || !conn) {
-      res.status(404).json({ error: 'Connected provider not found.' });
-      return;
-    }
-
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    let writeEnabled = conn.writeEnabled;
-    if (typeof body.writeEnabled === 'boolean') {
-      if (body.writeEnabled && !hasWriteScope(conn.grantedScopes, providerId)) {
-        res.status(403).json({
-          error: `Write scope (${def.writeScopes.join(', ')}) was not granted during OAuth. Reconnect with write access explicitly enabled.`,
-        });
+    try {
+      const principal = await authRequest(req, res);
+      if (!principal) return;
+      if (!isWorkspaceAdmin(principal.role)) {
+        res.status(403).json({ error: 'Only workspace owners or admins can modify integration permissions.' });
         return;
       }
-      writeEnabled = body.writeEnabled;
+      const providerId = String(req.params.provider) as IntegrationProviderId;
+      const def = getProviderDefinition(providerId);
+      const conn = await store().getConnection(principal.workspaceId, providerId);
+      if (!def || !conn) {
+        res.status(404).json({ error: 'Connected provider not found.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      let writeEnabled = conn.writeEnabled;
+      if (typeof body.writeEnabled === 'boolean') {
+        if (body.writeEnabled && !hasWriteScope(conn.grantedScopes, providerId)) {
+          res.status(403).json({
+            error: `Write scope (${def.writeScopes.join(', ')}) was not granted during OAuth. Reconnect with write access explicitly enabled.`,
+          });
+          return;
+        }
+        writeEnabled = body.writeEnabled;
+      }
+
+      const updated = await store().upsertConnection({
+        ...conn,
+        readEnabled: typeof body.readEnabled === 'boolean' ? body.readEnabled : conn.readEnabled,
+        writeEnabled,
+        syncEnabled: typeof body.syncEnabled === 'boolean' ? body.syncEnabled : conn.syncEnabled,
+        retentionDays:
+          typeof body.retentionDays === 'number'
+            ? Math.max(7, Math.min(3650, Math.round(body.retentionDays)))
+            : conn.retentionDays,
+      });
+
+      await store().upsertPermissionGrant({
+        connectionId: conn.id,
+        workspaceId: principal.workspaceId,
+        capability: def.readCapability,
+        granted: updated.readEnabled && hasReadScope(updated.grantedScopes, providerId),
+        requiresConfirmation: false,
+        grantedBy: principal.userId,
+        updatedAt: updated.updatedAt,
+      });
+      await store().upsertPermissionGrant({
+        connectionId: conn.id,
+        workspaceId: principal.workspaceId,
+        capability: def.writeCapability,
+        granted: updated.writeEnabled && hasWriteScope(updated.grantedScopes, providerId),
+        requiresConfirmation: true,
+        grantedBy: principal.userId,
+        updatedAt: updated.updatedAt,
+      });
+
+      await store().logAudit({
+        workspaceId: principal.workspaceId,
+        connectionId: conn.id,
+        providerId,
+        actorUserId: principal.userId,
+        action: 'permissions_updated',
+        summary: `Updated permissions (read=${updated.readEnabled}, write=${updated.writeEnabled}, sync=${updated.syncEnabled}, retention=${updated.retentionDays}d).`,
+      });
+
+      res.json({ connection: updated });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to update integration permissions.');
     }
-
-    const updated = await store().upsertConnection({
-      ...conn,
-      readEnabled: typeof body.readEnabled === 'boolean' ? body.readEnabled : conn.readEnabled,
-      writeEnabled,
-      syncEnabled: typeof body.syncEnabled === 'boolean' ? body.syncEnabled : conn.syncEnabled,
-      retentionDays:
-        typeof body.retentionDays === 'number'
-          ? Math.max(7, Math.min(3650, Math.round(body.retentionDays)))
-          : conn.retentionDays,
-    });
-
-    await store().upsertPermissionGrant({
-      connectionId: conn.id,
-      workspaceId: principal.workspaceId,
-      capability: def.readCapability,
-      granted: updated.readEnabled && hasReadScope(updated.grantedScopes, providerId),
-      requiresConfirmation: false,
-      grantedBy: principal.userId,
-      updatedAt: updated.updatedAt,
-    });
-    await store().upsertPermissionGrant({
-      connectionId: conn.id,
-      workspaceId: principal.workspaceId,
-      capability: def.writeCapability,
-      granted: updated.writeEnabled && hasWriteScope(updated.grantedScopes, providerId),
-      requiresConfirmation: true,
-      grantedBy: principal.userId,
-      updatedAt: updated.updatedAt,
-    });
-
-    await store().logAudit({
-      workspaceId: principal.workspaceId,
-      connectionId: conn.id,
-      providerId,
-      actorUserId: principal.userId,
-      action: 'permissions_updated',
-      summary: `Updated permissions (read=${updated.readEnabled}, write=${updated.writeEnabled}, sync=${updated.syncEnabled}, retention=${updated.retentionDays}d).`,
-    });
-
-    res.json({ connection: updated });
   });
 
   // Manual incremental sync
   router.post('/:provider/sync', async (req, res) => {
-    const principal = await authRequest(req, res);
-    if (!principal) return;
+    let principal: Awaited<ReturnType<typeof authRequest>> = null;
+    try {
+      principal = await authRequest(req, res);
+      if (!principal) return;
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to authenticate sync request.');
+      return;
+    }
+
     const providerId = String(req.params.provider) as IntegrationProviderId;
     if (providerId !== 'google_calendar') {
       res.status(501).json({ error: `Sync is not yet implemented for "${providerId}".` });
@@ -276,6 +336,16 @@ export function createIntegrationsRouter(params: {
 
     const startedAt = new Date().toISOString();
     try {
+      const existingConn = await store().getConnection(principal.workspaceId, providerId);
+      if (!existingConn) {
+        res.status(404).json({ error: `${providerId} is not connected.` });
+        return;
+      }
+      if (!isWorkspaceAdmin(principal.role) && existingConn.connectedBy !== principal.userId) {
+        res.status(403).json({ error: 'Only workspace owners, admins, or the connection owner can trigger sync.' });
+        return;
+      }
+
       const { token, connection } = await store().getFreshAccessToken(principal.workspaceId, providerId);
       if (!connection.readEnabled || !hasReadScope(connection.grantedScopes, providerId)) {
         res.status(403).json({ error: 'Read access is disabled or calendar read scope was not granted.' });
@@ -345,44 +415,70 @@ export function createIntegrationsRouter(params: {
       res.json({ sync: history, didFullResync: syncRes.didFullResync });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Sync failed.';
-      const conn = await store().getConnection(principal.workspaceId, providerId);
-      if (conn) {
-        await store().upsertConnection({ ...conn, healthStatus: 'error', lastSyncStatus: 'failed', lastError: msg });
-        await store().recordSyncHistory({
-          workspaceId: principal.workspaceId,
-          connectionId: conn.id,
-          providerId,
-          triggerMode: 'manual',
-          status: 'failed',
-          itemsFetched: 0,
-          itemsUpserted: 0,
-          itemsDeleted: 0,
-          conflicts: 0,
-          errorMessage: msg,
-          startedAt,
-          completedAt: new Date().toISOString(),
-        });
+      const status =
+        typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      try {
+        const conn = await store().getConnection(principal.workspaceId, providerId);
+        if (conn) {
+          await store().upsertConnection({ ...conn, healthStatus: 'error', lastSyncStatus: 'failed', lastError: msg });
+          await store().recordSyncHistory({
+            workspaceId: principal.workspaceId,
+            connectionId: conn.id,
+            providerId,
+            triggerMode: 'manual',
+            status: 'failed',
+            itemsFetched: 0,
+            itemsUpserted: 0,
+            itemsDeleted: 0,
+            conflicts: 0,
+            errorMessage: msg,
+            startedAt,
+            completedAt: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // Primary error takes precedence; avoid masking persistence outage
       }
-      res.status(500).json({ error: msg });
+      res.status(status).json({ error: msg });
     }
   });
 
   // External records & audit inspection
   router.get('/context', async (req, res) => {
-    const principal = await authRequest(req, res);
-    if (!principal) return;
-    const providerId = typeof req.query.providerId === 'string'
-      ? (req.query.providerId as IntegrationProviderId)
-      : undefined;
-    const records = await store().listExternalRecords(principal.workspaceId, { providerId, limit: 50 });
-    res.json({ records });
+    try {
+      const principal = await authRequest(req, res);
+      if (!principal) return;
+      const providerId = typeof req.query.providerId === 'string'
+        ? (req.query.providerId as IntegrationProviderId)
+        : undefined;
+      const records = await store().listExternalRecords(principal.workspaceId, { providerId, limit: 50 });
+      if (isWorkspaceAdmin(principal.role)) {
+        res.json({ records });
+        return;
+      }
+      const conns = await store().listConnections(principal.workspaceId);
+      const ownedConnIds = new Set(conns.filter((c) => c.connectedBy === principal.userId).map((c) => c.id));
+      res.json({ records: records.filter((r) => ownedConnIds.has(r.connectionId)) });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to load external context.');
+    }
   });
 
   router.get('/audit', async (req, res) => {
-    const principal = await authRequest(req, res);
-    if (!principal) return;
-    const events = await store().listAudit(principal.workspaceId, 50);
-    res.json({ events });
+    try {
+      const principal = await authRequest(req, res);
+      if (!principal) return;
+      if (!isWorkspaceAdmin(principal.role)) {
+        res.status(403).json({ error: 'Only workspace owners or admins can inspect integration audit events.' });
+        return;
+      }
+      const events = await store().listAudit(principal.workspaceId, 50);
+      res.json({ events });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to load integration audit events.');
+    }
   });
 
   return router;
@@ -390,13 +486,14 @@ export function createIntegrationsRouter(params: {
 
 /**
  * Shared OAuth callback handler registered at BOTH /auth/callback and /auth/callback/.
- * Enforces single-use CSRF state + browser-bound HttpOnly nonce cookie before token exchange.
+ * Enforces persistent single-use CSRF state + browser-bound HttpOnly nonce cookie before token exchange.
  * Never returns 502/503/504 (intercepted by AI Studio proxy).
  */
 export async function handleOAuthCallback(
   req: express.Request,
   res: express.Response,
-  intStore: IntegrationsStore = getIntegrationsStore()
+  intStore?: IntegrationsStore,
+  stateStore?: OAuthStateStore
 ) {
   const error = typeof req.query.error === 'string' ? req.query.error : undefined;
   const code = typeof req.query.code === 'string' ? req.query.code : undefined;
@@ -406,7 +503,15 @@ export async function handleOAuthCallback(
 
   res.clearCookie(STATE_COOKIE_NAME, STATE_COOKIE_OPTIONS);
 
-  const pending = consumeOAuthState(state, cookieNonce);
+  let pending: Awaited<ReturnType<typeof consumeOAuthStateRecord>> = null;
+  try {
+    pending = await consumeOAuthStateRecord(state, cookieNonce, stateStore);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'OAuth state validation unavailable';
+    res.status(500).type('html').send(renderOAuthCallbackHtml(false, undefined, msg));
+    return;
+  }
+
   if (error || !code || !pending) {
     res
       .status(400)
@@ -416,6 +521,7 @@ export async function handleOAuthCallback(
   }
 
   try {
+    const activeStore = intStore ?? getIntegrationsStore();
     if (pending.providerId !== 'google_calendar') {
       throw new Error(`Callback not implemented for ${pending.providerId}`);
     }
@@ -425,11 +531,11 @@ export async function handleOAuthCallback(
       codeVerifier: pending.codeVerifier,
     });
 
-    const existing = await intStore.getConnection(pending.workspaceId, pending.providerId);
+    const existing = await activeStore.getConnection(pending.workspaceId, pending.providerId);
     const nowIso = new Date().toISOString();
     const connectionId = existing?.id ?? crypto.randomUUID();
 
-    const connection = await intStore.upsertConnection({
+    const connection = await activeStore.upsertConnection({
       id: connectionId,
       workspaceId: pending.workspaceId,
       providerId: pending.providerId,
@@ -450,10 +556,10 @@ export async function handleOAuthCallback(
       updatedAt: nowIso,
     });
 
-    await intStore.saveEncryptedTokens(connection.id, pending.workspaceId, tokens);
+    await activeStore.saveEncryptedTokens(connection.id, pending.workspaceId, tokens);
 
     const def = getProviderDefinition(pending.providerId)!;
-    await intStore.upsertPermissionGrant({
+    await activeStore.upsertPermissionGrant({
       connectionId: connection.id,
       workspaceId: pending.workspaceId,
       capability: def.readCapability,
@@ -462,7 +568,7 @@ export async function handleOAuthCallback(
       grantedBy: pending.userId,
       updatedAt: nowIso,
     });
-    await intStore.upsertPermissionGrant({
+    await activeStore.upsertPermissionGrant({
       connectionId: connection.id,
       workspaceId: pending.workspaceId,
       capability: def.writeCapability,
@@ -472,7 +578,7 @@ export async function handleOAuthCallback(
       updatedAt: nowIso,
     });
 
-    await intStore.logAudit({
+    await activeStore.logAudit({
       workspaceId: pending.workspaceId,
       connectionId: connection.id,
       providerId: pending.providerId,

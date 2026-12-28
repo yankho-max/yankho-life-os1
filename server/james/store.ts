@@ -25,25 +25,38 @@ export function createDefaultIdentity(workspaceId: string): JamesIdentity {
   };
 }
 
+export class JamesPersistenceError extends Error {
+  readonly statusCode: number;
+  constructor(message: string, statusCode = 503) {
+    super(message);
+    this.name = 'JamesPersistenceError';
+    this.statusCode = statusCode;
+  }
+}
+
 export interface JamesRepository {
   readonly persistenceMode: 'supabase' | 'memory';
   getIdentity(workspaceId: string): Promise<JamesIdentity>;
   upsertIdentity(identity: JamesIdentity, actorUserId: string): Promise<JamesIdentity>;
 
-  listMemories(workspaceId: string, opts?: { status?: MemoryApprovalStatus; category?: MemoryCategory }): Promise<JamesMemory[]>;
+  listMemories(
+    workspaceId: string,
+    opts?: { userId?: string; status?: MemoryApprovalStatus; category?: MemoryCategory }
+  ): Promise<JamesMemory[]>;
   createMemory(input: Omit<JamesMemory, 'id' | 'createdAt' | 'updatedAt'>): Promise<JamesMemory>;
   updateMemory(
     workspaceId: string,
     memoryId: string,
-    patch: Partial<Pick<JamesMemory, 'title' | 'content' | 'category' | 'confidence' | 'approvalStatus' | 'approvedBy' | 'approvedAt' | 'expiresAt' | 'supersededBy'>>
+    patch: Partial<Pick<JamesMemory, 'title' | 'content' | 'category' | 'confidence' | 'approvalStatus' | 'approvedBy' | 'approvedAt' | 'expiresAt' | 'supersededBy'>>,
+    ownerUserId?: string
   ): Promise<JamesMemory | null>;
-  deleteMemory(workspaceId: string, memoryId: string): Promise<boolean>;
+  deleteMemory(workspaceId: string, memoryId: string, ownerUserId?: string): Promise<boolean>;
 
   recordAgentRun(run: Omit<AgentRunRecord, 'id' | 'createdAt'>): Promise<AgentRunRecord>;
-  listAgentRuns(workspaceId: string, limit?: number): Promise<AgentRunRecord[]>;
+  listAgentRuns(workspaceId: string, limit?: number, userId?: string): Promise<AgentRunRecord[]>;
 
   recordDecision(decision: Omit<JamesDecisionRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<JamesDecisionRecord>;
-  listDecisions(workspaceId: string, limit?: number): Promise<JamesDecisionRecord[]>;
+  listDecisions(workspaceId: string, limit?: number, userId?: string): Promise<JamesDecisionRecord[]>;
 
   saveConfirmation(record: PersistentConfirmationRecord): Promise<PersistentConfirmationRecord>;
   getConfirmation(confirmationId: string): Promise<PersistentConfirmationRecord | null>;
@@ -51,7 +64,7 @@ export interface JamesRepository {
     confirmationId: string,
     patch: Partial<Pick<PersistentConfirmationRecord, 'status' | 'executionStatus' | 'executionResult' | 'executionError' | 'resolvedAt' | 'executedAt'>>
   ): Promise<PersistentConfirmationRecord | null>;
-  listConfirmations(workspaceId: string, limit?: number): Promise<PersistentConfirmationRecord[]>;
+  listConfirmations(workspaceId: string, limit?: number, userId?: string): Promise<PersistentConfirmationRecord[]>;
 }
 
 const g = globalThis as typeof globalThis & {
@@ -82,11 +95,12 @@ export class InMemoryJamesStore implements JamesRepository {
 
   async listMemories(
     workspaceId: string,
-    opts?: { status?: MemoryApprovalStatus; category?: MemoryCategory }
+    opts?: { userId?: string; status?: MemoryApprovalStatus; category?: MemoryCategory }
   ): Promise<JamesMemory[]> {
     const nowMs = Date.now();
     return Array.from(this.memories.values())
       .filter((m) => m.workspaceId === workspaceId)
+      .filter((m) => !opts?.userId || m.createdBy === opts.userId)
       .filter((m) => !opts?.status || m.approvalStatus === opts.status)
       .filter((m) => !opts?.category || m.category === opts.category)
       .filter((m) => !m.expiresAt || Date.parse(m.expiresAt) > nowMs || opts?.status === 'archived')
@@ -103,18 +117,21 @@ export class InMemoryJamesStore implements JamesRepository {
   async updateMemory(
     workspaceId: string,
     memoryId: string,
-    patch: Partial<Pick<JamesMemory, 'title' | 'content' | 'category' | 'confidence' | 'approvalStatus' | 'approvedBy' | 'approvedAt' | 'expiresAt' | 'supersededBy'>>
+    patch: Partial<Pick<JamesMemory, 'title' | 'content' | 'category' | 'confidence' | 'approvalStatus' | 'approvedBy' | 'approvedAt' | 'expiresAt' | 'supersededBy'>>,
+    ownerUserId?: string
   ): Promise<JamesMemory | null> {
     const existing = this.memories.get(memoryId);
     if (!existing || existing.workspaceId !== workspaceId) return null;
+    if (ownerUserId && existing.createdBy !== ownerUserId) return null;
     const next: JamesMemory = { ...existing, ...patch, updatedAt: new Date().toISOString() };
     this.memories.set(memoryId, next);
     return next;
   }
 
-  async deleteMemory(workspaceId: string, memoryId: string): Promise<boolean> {
+  async deleteMemory(workspaceId: string, memoryId: string, ownerUserId?: string): Promise<boolean> {
     const existing = this.memories.get(memoryId);
     if (!existing || existing.workspaceId !== workspaceId) return false;
+    if (ownerUserId && existing.createdBy !== ownerUserId) return false;
     return this.memories.delete(memoryId);
   }
 
@@ -124,9 +141,10 @@ export class InMemoryJamesStore implements JamesRepository {
     return record;
   }
 
-  async listAgentRuns(workspaceId: string, limit = 50): Promise<AgentRunRecord[]> {
+  async listAgentRuns(workspaceId: string, limit = 50, userId?: string): Promise<AgentRunRecord[]> {
     return Array.from(this.runs.values())
       .filter((r) => r.workspaceId === workspaceId)
+      .filter((r) => !userId || r.userId === userId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, limit);
   }
@@ -138,9 +156,10 @@ export class InMemoryJamesStore implements JamesRepository {
     return record;
   }
 
-  async listDecisions(workspaceId: string, limit = 50): Promise<JamesDecisionRecord[]> {
+  async listDecisions(workspaceId: string, limit = 50, userId?: string): Promise<JamesDecisionRecord[]> {
     return Array.from(this.decisions.values())
       .filter((d) => d.workspaceId === workspaceId)
+      .filter((d) => !userId || d.createdBy === userId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, limit);
   }
@@ -166,9 +185,10 @@ export class InMemoryJamesStore implements JamesRepository {
     return { ...next, arguments: structuredClone(next.arguments) };
   }
 
-  async listConfirmations(workspaceId: string, limit = 50): Promise<PersistentConfirmationRecord[]> {
+  async listConfirmations(workspaceId: string, limit = 50, userId?: string): Promise<PersistentConfirmationRecord[]> {
     return Array.from(this.confirmations.values())
       .filter((c) => c.workspaceId === workspaceId)
+      .filter((c) => !userId || c.userId === userId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, limit);
   }
@@ -176,12 +196,10 @@ export class InMemoryJamesStore implements JamesRepository {
 
 /**
  * Supabase-backed persistent store using service_role on the server.
- * Activated automatically whenever SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are set
- * (and migrations 0007 are applied).
+ * Never silently falls back to in-memory storage; database failures raise JamesPersistenceError.
  */
 export class SupabaseJamesStore implements JamesRepository {
   readonly persistenceMode = 'supabase' as const;
-  private fallback = new InMemoryJamesStore();
 
   constructor(private client: SupabaseClient) {}
 
@@ -229,7 +247,9 @@ export class SupabaseJamesStore implements JamesRepository {
       .select('*')
       .eq('workspace_id', workspaceId)
       .limit(1);
-    if (error) return this.fallback.getIdentity(workspaceId);
+    if (error) {
+      throw new JamesPersistenceError(`Failed to load James identity from Supabase: ${error.message}`);
+    }
     const row = Array.isArray(data) ? (data[0] as Record<string, unknown> | undefined) : undefined;
     return row ? this.mapIdentity(row, workspaceId) : createDefaultIdentity(workspaceId);
   }
@@ -256,14 +276,16 @@ export class SupabaseJamesStore implements JamesRepository {
       )
       .select('*')
       .limit(1);
-    if (error) return this.fallback.upsertIdentity(identity);
+    if (error) {
+      throw new JamesPersistenceError(`Failed to save James identity to Supabase: ${error.message}`);
+    }
     const row = Array.isArray(data) ? (data[0] as Record<string, unknown> | undefined) : undefined;
     return row ? this.mapIdentity(row, identity.workspaceId) : identity;
   }
 
   async listMemories(
     workspaceId: string,
-    opts?: { status?: MemoryApprovalStatus; category?: MemoryCategory }
+    opts?: { userId?: string; status?: MemoryApprovalStatus; category?: MemoryCategory }
   ): Promise<JamesMemory[]> {
     let query = this.client
       .schema('james')
@@ -271,11 +293,17 @@ export class SupabaseJamesStore implements JamesRepository {
       .select('*')
       .eq('workspace_id', workspaceId)
       .order('updated_at', { ascending: false });
+    if (opts?.userId) query = query.eq('created_by', opts.userId);
     if (opts?.status) query = query.eq('approval_status', opts.status);
     if (opts?.category) query = query.eq('category', opts.category);
     const { data, error } = await query;
-    if (error) return this.fallback.listMemories(workspaceId, opts);
-    return (Array.isArray(data) ? data : []).map((r) => this.mapMemory(r as Record<string, unknown>));
+    if (error) {
+      throw new JamesPersistenceError(`Failed to list James memories from Supabase: ${error.message}`);
+    }
+    const nowMs = Date.now();
+    return (Array.isArray(data) ? data : [])
+      .map((r) => this.mapMemory(r as Record<string, unknown>))
+      .filter((m) => !m.expiresAt || Date.parse(m.expiresAt) > nowMs || opts?.status === 'archived');
   }
 
   async createMemory(input: Omit<JamesMemory, 'id' | 'createdAt' | 'updatedAt'>): Promise<JamesMemory> {
@@ -294,19 +322,26 @@ export class SupabaseJamesStore implements JamesRepository {
         approval_status: input.approvalStatus,
         approved_by: input.approvedBy,
         approved_at: input.approvedAt,
+        superseded_by: input.supersededBy,
         expires_at: input.expiresAt,
         created_by: input.createdBy,
       })
       .select('*')
       .limit(1);
-    if (error || !Array.isArray(data) || !data[0]) return this.fallback.createMemory(input);
+    if (error) {
+      throw new JamesPersistenceError(`Failed to create James memory in Supabase: ${error.message}`);
+    }
+    if (!Array.isArray(data) || !data[0]) {
+      throw new JamesPersistenceError('Supabase did not return the inserted James memory record.');
+    }
     return this.mapMemory(data[0] as Record<string, unknown>);
   }
 
   async updateMemory(
     workspaceId: string,
     memoryId: string,
-    patch: Partial<Pick<JamesMemory, 'title' | 'content' | 'category' | 'confidence' | 'approvalStatus' | 'approvedBy' | 'approvedAt' | 'expiresAt' | 'supersededBy'>>
+    patch: Partial<Pick<JamesMemory, 'title' | 'content' | 'category' | 'confidence' | 'approvalStatus' | 'approvedBy' | 'approvedAt' | 'expiresAt' | 'supersededBy'>>,
+    ownerUserId?: string
   ): Promise<JamesMemory | null> {
     const mapped: Record<string, unknown> = { updated_at: new Date().toISOString() };
     if (patch.title !== undefined) mapped.title = patch.title;
@@ -319,28 +354,36 @@ export class SupabaseJamesStore implements JamesRepository {
     if (patch.expiresAt !== undefined) mapped.expires_at = patch.expiresAt;
     if (patch.supersededBy !== undefined) mapped.superseded_by = patch.supersededBy;
 
-    const { data, error } = await this.client
+    let query = this.client
       .schema('james')
       .from('memories')
       .update(mapped)
       .eq('id', memoryId)
-      .eq('workspace_id', workspaceId)
-      .select('*')
-      .limit(1);
-    if (error) return this.fallback.updateMemory(workspaceId, memoryId, patch);
+      .eq('workspace_id', workspaceId);
+    if (ownerUserId) query = query.eq('created_by', ownerUserId);
+
+    const { data, error } = await query.select('*').limit(1);
+    if (error) {
+      throw new JamesPersistenceError(`Failed to update James memory in Supabase: ${error.message}`);
+    }
     const row = Array.isArray(data) ? (data[0] as Record<string, unknown> | undefined) : undefined;
     return row ? this.mapMemory(row) : null;
   }
 
-  async deleteMemory(workspaceId: string, memoryId: string): Promise<boolean> {
-    const { error } = await this.client
+  async deleteMemory(workspaceId: string, memoryId: string, ownerUserId?: string): Promise<boolean> {
+    let query = this.client
       .schema('james')
       .from('memories')
       .delete()
       .eq('id', memoryId)
       .eq('workspace_id', workspaceId);
-    if (error) return this.fallback.deleteMemory(workspaceId, memoryId);
-    return true;
+    if (ownerUserId) query = query.eq('created_by', ownerUserId);
+
+    const { data, error } = await query.select('id').limit(1);
+    if (error) {
+      throw new JamesPersistenceError(`Failed to delete James memory in Supabase: ${error.message}`);
+    }
+    return Array.isArray(data) && data.length > 0;
   }
 
   async recordAgentRun(run: Omit<AgentRunRecord, 'id' | 'createdAt'>): Promise<AgentRunRecord> {
@@ -365,20 +408,29 @@ export class SupabaseJamesStore implements JamesRepository {
       })
       .select('*')
       .limit(1);
-    if (error || !Array.isArray(data) || !data[0]) return this.fallback.recordAgentRun(run);
+    if (error) {
+      throw new JamesPersistenceError(`Failed to persist James agent run in Supabase: ${error.message}`);
+    }
+    if (!Array.isArray(data) || !data[0]) {
+      throw new JamesPersistenceError('Supabase did not return the inserted James agent run record.');
+    }
     const r = data[0] as Record<string, unknown>;
     return { ...run, id: String(r.id), createdAt: String(r.created_at) };
   }
 
-  async listAgentRuns(workspaceId: string, limit = 50): Promise<AgentRunRecord[]> {
-    const { data, error } = await this.client
+  async listAgentRuns(workspaceId: string, limit = 50, userId?: string): Promise<AgentRunRecord[]> {
+    let query = this.client
       .schema('james')
       .from('agent_runs')
       .select('*')
       .eq('workspace_id', workspaceId)
       .order('created_at', { ascending: false })
       .limit(limit);
-    if (error) return this.fallback.listAgentRuns(workspaceId, limit);
+    if (userId) query = query.eq('user_id', userId);
+    const { data, error } = await query;
+    if (error) {
+      throw new JamesPersistenceError(`Failed to list James agent runs from Supabase: ${error.message}`);
+    }
     return (Array.isArray(data) ? data : []).map((raw) => {
       const r = raw as Record<string, unknown>;
       return {
@@ -418,20 +470,29 @@ export class SupabaseJamesStore implements JamesRepository {
       })
       .select('*')
       .limit(1);
-    if (error || !Array.isArray(data) || !data[0]) return this.fallback.recordDecision(decision);
+    if (error) {
+      throw new JamesPersistenceError(`Failed to persist James decision in Supabase: ${error.message}`);
+    }
+    if (!Array.isArray(data) || !data[0]) {
+      throw new JamesPersistenceError('Supabase did not return the inserted James decision record.');
+    }
     const r = data[0] as Record<string, unknown>;
     return { ...decision, id: String(r.id), createdAt: String(r.created_at), updatedAt: String(r.updated_at) };
   }
 
-  async listDecisions(workspaceId: string, limit = 50): Promise<JamesDecisionRecord[]> {
-    const { data, error } = await this.client
+  async listDecisions(workspaceId: string, limit = 50, userId?: string): Promise<JamesDecisionRecord[]> {
+    let query = this.client
       .schema('james')
       .from('decisions')
       .select('*')
       .eq('workspace_id', workspaceId)
       .order('created_at', { ascending: false })
       .limit(limit);
-    if (error) return this.fallback.listDecisions(workspaceId, limit);
+    if (userId) query = query.eq('created_by', userId);
+    const { data, error } = await query;
+    if (error) {
+      throw new JamesPersistenceError(`Failed to list James decisions from Supabase: ${error.message}`);
+    }
     return (Array.isArray(data) ? data : []).map((raw) => {
       const r = raw as Record<string, unknown>;
       return {
@@ -469,7 +530,9 @@ export class SupabaseJamesStore implements JamesRepository {
         execution_status: record.executionStatus,
         expires_at: new Date(record.expiresAtMs).toISOString(),
       });
-    if (error) return this.fallback.saveConfirmation(record);
+    if (error) {
+      throw new JamesPersistenceError(`Failed to save pending confirmation in Supabase: ${error.message}`);
+    }
     return record;
   }
 
@@ -503,9 +566,11 @@ export class SupabaseJamesStore implements JamesRepository {
       .select('*')
       .eq('id', confirmationId)
       .limit(1);
-    if (error) return this.fallback.getConfirmation(confirmationId);
+    if (error) {
+      throw new JamesPersistenceError(`Failed to load pending confirmation from Supabase: ${error.message}`);
+    }
     const row = Array.isArray(data) ? (data[0] as Record<string, unknown> | undefined) : undefined;
-    return row ? this.mapConf(row) : await this.fallback.getConfirmation(confirmationId);
+    return row ? this.mapConf(row) : null;
   }
 
   async updateConfirmation(
@@ -527,25 +592,35 @@ export class SupabaseJamesStore implements JamesRepository {
       .eq('id', confirmationId)
       .select('*')
       .limit(1);
-    if (error) return this.fallback.updateConfirmation(confirmationId, patch);
+    if (error) {
+      throw new JamesPersistenceError(`Failed to update pending confirmation in Supabase: ${error.message}`);
+    }
     const row = Array.isArray(data) ? (data[0] as Record<string, unknown> | undefined) : undefined;
-    return row ? this.mapConf(row) : await this.fallback.updateConfirmation(confirmationId, patch);
+    return row ? this.mapConf(row) : null;
   }
 
-  async listConfirmations(workspaceId: string, limit = 50): Promise<PersistentConfirmationRecord[]> {
-    const { data, error } = await this.client
+  async listConfirmations(workspaceId: string, limit = 50, userId?: string): Promise<PersistentConfirmationRecord[]> {
+    let query = this.client
       .schema('intelligence')
       .from('pending_confirmations')
       .select('*')
       .eq('workspace_id', workspaceId)
       .order('created_at', { ascending: false })
       .limit(limit);
-    if (error) return this.fallback.listConfirmations(workspaceId, limit);
+    if (userId) query = query.eq('requested_by', userId);
+    const { data, error } = await query;
+    if (error) {
+      throw new JamesPersistenceError(`Failed to list pending confirmations from Supabase: ${error.message}`);
+    }
     return (Array.isArray(data) ? data : []).map((r) => this.mapConf(r as Record<string, unknown>));
   }
 }
 
 let cachedRepo: JamesRepository | null = null;
+
+export function resetJamesRepositoryForTests() {
+  cachedRepo = null;
+}
 
 export function getJamesRepository(): JamesRepository {
   if (cachedRepo) return cachedRepo;
@@ -556,8 +631,13 @@ export function getJamesRepository(): JamesRepository {
       auth: { persistSession: false, autoRefreshToken: false },
     });
     cachedRepo = new SupabaseJamesStore(adminClient);
-  } else {
-    cachedRepo = new InMemoryJamesStore();
+    return cachedRepo;
   }
+  if (process.env.NODE_ENV === 'production') {
+    throw new JamesPersistenceError(
+      'James persistence requires Supabase in production. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.'
+    );
+  }
+  cachedRepo = new InMemoryJamesStore();
   return cachedRepo;
 }
