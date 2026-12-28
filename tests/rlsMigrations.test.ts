@@ -93,4 +93,18 @@ describe('Supabase migrations 0003–0006 compatibility & RLS security contracts
     expect(m0006).toContain("'james'");
     expect(m0006).toContain("'integrations'");
   });
+
+  it('uses unambiguous PL/pgSQL locals and qualified parameter references in migration 0004', () => {
+    expect(m0004).toMatch(/v_missing_cols text;/i);
+    expect(m0004).toMatch(/v_schema_name text;/i);
+    expect(m0004).toMatch(/v_table_name text;/i);
+    expect(m0004).toMatch(/v_has_created_by boolean;/i);
+    expect(m0004).toMatch(/c\.table_schema = v_schema_name/i);
+    expect(m0004).toMatch(/c\.table_name = v_table_name/i);
+    expect(m0004).not.toMatch(/c\.table_name\s*=\s*table_name\b/i);
+    expect(m0004).not.toMatch(/c\.table_schema\s*=\s*schema_name\b/i);
+    expect(m0004).toMatch(/wm\.workspace_id = is_workspace_member\.target_workspace_id/i);
+    expect(m0004).toMatch(/wm\.workspace_id = has_workspace_role\.target_workspace_id/i);
+    expect(m0004).toMatch(/wm\.role::text = any \(has_workspace_role\.allowed_roles\)/i);
+  });
 });

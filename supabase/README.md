@@ -21,10 +21,12 @@ Fixed during the audit before applying to live:
    - Fixed `life.relationships.circle` default from invalid `'personal'` to `'friend'` (matching its `CHECK` constraint).
    - Added `default auth.uid()` on `created_by` columns.
    - Included `'james'` and `'integrations'` in default `core.workspace_settings.enabled_modules` (15 modules).
-2. **`0004_rls_and_security_functions.sql`**:
+2. **`0004_rls_and_security_functions.sql`** *(reconciled with live `0004_rls_and_security_functions_corrected`)*:
    - Fixed `core.is_workspace_member(uuid)` and `core.has_workspace_role(uuid, text[])` to query **`public.workspace_members`**.
+   - Qualified column (`wm.*`) and parameter (`is_workspace_member.*` / `has_workspace_role.*`) references without renaming input parameters.
+   - Prefixed PL/pgSQL local variables (`v_missing_cols`, `v_schema_name`, `v_table_name`, `v_has_created_by`) to eliminate the `information_schema.columns.table_name` ambiguity error.
    - Added pre-flight assertions checking `public.workspace_members` has `workspace_id`, `user_id`, and `role`.
-   - Cast `wm.role::text = any (allowed_roles)` to work safely whether `role` is text or enum.
+   - Cast `wm.role::text = any (has_workspace_role.allowed_roles)` to work safely whether `role` is text or enum.
    - Separated workspace-shared configuration (`core.workspace_settings`: members read, `owner`/`admin` write) from per-user records (`core.idempotency_keys` and all personal domain tables: `created_by = auth.uid()` on all permitted verbs).
    - Added explicit least-privilege table grants (`select, insert` only on `core.idempotency_keys`).
 3. **`0005_audit_and_intelligence.sql`**:
@@ -64,9 +66,12 @@ Custom-schema tables (`0003`–`0005`):
      - `activity.revisions` (append-only `SELECT`/`INSERT`): `core.is_workspace_member(workspace_id) and edited_by = auth.uid()`, plus `INSERT` checks parent `activity.records` row belongs to `auth.uid()` in the same workspace
      - `activity.preferences` (`SELECT`/`INSERT`/`UPDATE`/`DELETE`): `core.is_workspace_member(workspace_id) and user_id = auth.uid()`
    - Adds partial and composite B-tree indexes for paginated timelines, activity-type analytics, revision history (`idx_activity_revisions_ws_editor_created`), module linkage, and active/paused timers.
+8. **`0010_service_role_credential_vault_access.sql`** *(reconciled with live hardening migration)*:
+   - Grants `usage` on schema `integrations` and `select, insert, update, delete` on `integrations.credential_vault` and `integrations.oauth_states` strictly to `service_role`.
+   - Explicitly re-revokes all privileges on both tables from `public, anon, authenticated` and keeps default-deny RLS enabled (zero browser policies).
 
-## Compatibility Verification Required Before Applying `0003`–`0009`
-Migrations `0001` and `0002` are **not** stored in this workspace and no live DB credentials are configured here. Before running `0003`–`0009` in the live Supabase SQL Editor:
+## Compatibility Verification Required Before Applying Pending Migrations
+Migrations `0001` and `0002` are **not** stored in this workspace and no live DB credentials are configured here. When applying `0003`–`0010` to a fresh environment or staging branch:
 1. Inspect existing `CHECK` and `UNIQUE` constraints on `public.*`:
    ```sql
    select conrelid::regclass as table_name, conname, pg_get_constraintdef(oid)
@@ -78,6 +83,6 @@ Migrations `0001` and `0002` are **not** stored in this workspace and no live DB
 2. Verify `public.workspaces.id` is `uuid`, and `public.workspace_members` has `workspace_id` (`uuid`), `user_id` (`uuid`), and `role` (`text` or enum containing `'owner'`/`'admin'`).
 3. Verify `public.tasks.status` accepts `'todo'`, `'in_progress'`, `'done'` and `public.goals.status` / `public.habits.cadence` match the app enums.
 4. Verify `public.daily_plans` (`workspace_id, plan_date`), `public.habit_entries` (`habit_id, entry_date`), `finance.budgets`, and `wellness.checkins` unique constraints match the natural-key lookup logic in `src/lib/supabaseSync.ts`.
-5. Run `0003` → `0004` → `0005` → `0006` → `0007` → `0008` → `0009` in order inside a staging branch or transaction first.
+5. Run `0003` → `0004` → `0005` → `0006` → `0007` → `0008` → `0009` → `0010` in order inside a staging branch or transaction first.
 6. Expose schemas in **Supabase Dashboard → Settings → API → Exposed schemas**: `public, core, academics, finance, projects, wellness, life, knowledge, automation, intelligence, audit, james, integrations, activity`.
 7. Re-run Supabase Security & Performance Advisors afterward.

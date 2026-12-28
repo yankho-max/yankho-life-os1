@@ -1,20 +1,22 @@
 -- Yankho Life OS — Migration 0004: Row Level Security & Authorization Helpers
+-- Reconciled with live migration: 0004_rls_and_security_functions_corrected
 -- Security principles:
 --   1. Never trust auth.jwt() -> user_metadata for authorization.
 --   2. Authorize strictly via live table public.workspace_members using auth.uid().
 --   3. Lock search_path on SECURITY DEFINER helpers.
 --   4. Explicit least-privilege GRANT/REVOKE on all domain tables.
+--   5. Qualify column/parameter references and prefix PL/pgSQL locals with v_ to avoid ambiguity.
 
 do $$
 declare
-  missing_cols text;
+  v_missing_cols text;
 begin
   if to_regclass('public.workspace_members') is null then
     raise exception 'Migration 0004 aborted: public.workspace_members does not exist. Confirm live schema from migration 0001.';
   end if;
 
   select string_agg(req.col, ', ')
-  into missing_cols
+  into v_missing_cols
   from (values ('workspace_id'), ('user_id'), ('role')) as req(col)
   where not exists (
     select 1
@@ -24,8 +26,8 @@ begin
       and c.column_name = req.col
   );
 
-  if missing_cols is not null then
-    raise exception 'Migration 0004 aborted: public.workspace_members is missing expected column(s): %', missing_cols;
+  if v_missing_cols is not null then
+    raise exception 'Migration 0004 aborted: public.workspace_members is missing expected column(s): %', v_missing_cols;
   end if;
 end $$;
 
@@ -39,7 +41,7 @@ as $$
   select exists (
     select 1
     from public.workspace_members wm
-    where wm.workspace_id = target_workspace_id
+    where wm.workspace_id = is_workspace_member.target_workspace_id
       and wm.user_id = auth.uid()
   );
 $$;
@@ -54,9 +56,9 @@ as $$
   select exists (
     select 1
     from public.workspace_members wm
-    where wm.workspace_id = target_workspace_id
+    where wm.workspace_id = has_workspace_role.target_workspace_id
       and wm.user_id = auth.uid()
-      and wm.role::text = any (allowed_roles)
+      and wm.role::text = any (has_workspace_role.allowed_roles)
   );
 $$;
 
@@ -70,9 +72,9 @@ grant execute on function core.has_workspace_role(uuid, text[]) to authenticated
 do $$
 declare
   tbl text;
-  has_created_by boolean;
-  schema_name text;
-  table_name text;
+  v_has_created_by boolean;
+  v_schema_name text;
+  v_table_name text;
 begin
   foreach tbl in array array[
     'core.workspace_settings',
@@ -90,16 +92,16 @@ begin
     'knowledge.notes',
     'automation.rules'
   ] loop
-    schema_name := split_part(tbl, '.', 1);
-    table_name := split_part(tbl, '.', 2);
+    v_schema_name := split_part(tbl, '.', 1);
+    v_table_name := split_part(tbl, '.', 2);
 
     select exists (
       select 1
       from information_schema.columns c
-      where c.table_schema = schema_name
-        and c.table_name = table_name
+      where c.table_schema = v_schema_name
+        and c.table_name = v_table_name
         and c.column_name = 'created_by'
-    ) into has_created_by;
+    ) into v_has_created_by;
 
     execute format('revoke all on table %s from public, anon', tbl);
     if tbl = 'core.idempotency_keys' then
@@ -142,7 +144,7 @@ begin
         'create policy ws_insert on %s for insert to authenticated with check (core.is_workspace_member(workspace_id) and created_by = auth.uid())',
         tbl
       );
-    elsif has_created_by then
+    elsif v_has_created_by then
       -- Personal Life OS domain tables (finance, wellness, academics, life, knowledge, projects, automation):
       -- Workspace membership alone never grants access to another user's private records.
       execute format(
