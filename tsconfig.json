@@ -13,5 +13,5 @@
     "allowImportingTsExtensions": true,
     "types": ["vite/client", "vite-plugin-pwa/client", "node"]
   },
-  "include": ["src", "server", "server.ts", "tests", "vite.config.ts"]
+  "include": ["src", "server", "server.ts", "netlify", "tests", "vite.config.ts"]
 }

@@ -1,11 +1,21 @@
 import type { AIProviderAdapter, AIToolDefinition } from '../types.ts';
 
+function resolveAnthropicKey(): string {
+  return (process.env.ANTHROPIC_API_KEY || '').trim();
+}
+
+function attachStatusError(message: string, statusCode: number): Error {
+  const err = new Error(message) as Error & { statusCode?: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
 export class AnthropicAdapter implements AIProviderAdapter {
   readonly id = 'anthropic' as const;
   readonly defaultModel = 'claude-3-5-sonnet-latest';
 
   isConfigured(): boolean {
-    return Boolean(process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim().length > 0);
+    return resolveAnthropicKey().length > 0;
   }
 
   async runTurn(input: {
@@ -14,8 +24,12 @@ export class AnthropicAdapter implements AIProviderAdapter {
     history: Array<{ role: 'user' | 'assistant'; text: string }>;
     tools: AIToolDefinition[];
   }) {
-    if (!this.isConfigured()) {
-      throw new Error('Anthropic API key is not configured in server secrets (ANTHROPIC_API_KEY).');
+    const apiKey = resolveAnthropicKey();
+    if (!apiKey) {
+      throw attachStatusError(
+        'Anthropic API key is not configured on the server (set ANTHROPIC_API_KEY).',
+        503
+      );
     }
 
     const messages = [
@@ -23,29 +37,38 @@ export class AnthropicAdapter implements AIProviderAdapter {
       { role: 'user', content: input.prompt },
     ];
 
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': process.env.ANTHROPIC_API_KEY ?? '',
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: this.defaultModel,
-        max_tokens: 1024,
-        system: input.systemInstruction,
-        messages,
-        tools: input.tools.map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          input_schema: tool.parameters,
-        })),
-      }),
-    });
+    let response: Response;
+    try {
+      response = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: this.defaultModel,
+          max_tokens: 1024,
+          system: input.systemInstruction,
+          messages,
+          tools: input.tools.map((tool) => ({
+            name: tool.name,
+            description: tool.description,
+            input_schema: tool.parameters,
+          })),
+        }),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network error reaching Anthropic API.';
+      throw attachStatusError(`Anthropic connection error: ${msg}`, 502);
+    }
 
     if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`Anthropic request failed (${response.status}): ${errText.slice(0, 200)}`);
+      const errText = (await response.text()).split(apiKey).join('[REDACTED]').slice(0, 200);
+      throw attachStatusError(
+        `Anthropic request failed (${response.status}): ${errText}`,
+        response.status === 429 ? 429 : 502
+      );
     }
 
     const payload = (await response.json()) as {

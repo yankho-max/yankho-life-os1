@@ -11,6 +11,11 @@ import { isLockedModule, normalizeEnabledModules } from './modules.ts';
 import { buildSampleWorkspace } from './sampleData.ts';
 import { getSupabaseClient, getSupabaseConfig } from './supabase.ts';
 import {
+  createInitialCapabilities,
+  probeServerCapabilities,
+  type ServerCapabilities,
+} from './diagnostics.ts';
+import {
   pullAuthenticatedWorkspace,
   pushSyncQueue,
   resolveUserWorkspace,
@@ -62,13 +67,7 @@ import type {
 
 type CollectionKey = SyncCollectionKey;
 
-export interface ServerCapabilities {
-  gemini: boolean;
-  openai: boolean;
-  anthropic: boolean;
-  supabaseUrl: string;
-  hasAnonKey: boolean;
-}
+export type { ServerCapabilities };
 
 export interface SyncStatusReport {
   isSyncing: boolean;
@@ -86,6 +85,9 @@ interface OSContextValue {
   session: Session | null;
   authMode: 'supabase' | 'local';
   supabaseConfigured: boolean;
+  supabaseUrl: string;
+  supabaseKeySource: 'publishable' | 'anon' | 'missing';
+  supabaseDiagnostic: string | null;
   syncStatus: 'local' | 'synced' | 'pending' | 'syncing' | 'error' | 'offline';
   syncReport: SyncStatusReport;
   capabilities: ServerCapabilities;
@@ -106,7 +108,7 @@ interface OSContextValue {
   pullCloudWorkspace: () => Promise<void>;
   getAccessToken: () => string | null;
   signInWithSupabase: (email: string, password: string) => Promise<{ error: string | null }>;
-  signUpWithSupabase: (email: string, password: string) => Promise<{ error: string | null }>;
+  signUpWithSupabase: (email: string, password: string) => Promise<{ error: string | null; sessionCreated?: boolean }>;
   signOut: () => Promise<void>;
   refreshCapabilities: () => Promise<void>;
   // Universal Activity Capture & Timer API
@@ -164,15 +166,16 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
     workspaceRole: null,
     authError: null,
   });
-  const [capabilities, setCapabilities] = useState<ServerCapabilities>({
-    gemini: false,
-    openai: false,
-    anthropic: false,
-    supabaseUrl: getSupabaseConfig().url,
-    hasAnonKey: getSupabaseConfig().configured,
-  });
+  const initialSupabaseConfig = getSupabaseConfig();
+  const [capabilities, setCapabilities] = useState<ServerCapabilities>(() =>
+    createInitialCapabilities(
+      initialSupabaseConfig.url,
+      initialSupabaseConfig.keySource,
+      initialSupabaseConfig.configured
+    )
+  );
 
-  const supabaseConfig = getSupabaseConfig();
+  const supabaseConfig = initialSupabaseConfig;
   const dataRef = useRef(data);
   dataRef.current = data;
   const userRef = useRef<User | null>(user);
@@ -204,24 +207,9 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshCapabilities = useCallback(async () => {
-    try {
-      const res = await fetch('/api/config/public');
-      if (!res.ok) return;
-      const body = (await res.json()) as {
-        supabaseUrl?: string;
-        hasAnonKey?: boolean;
-        aiProviders?: { gemini?: boolean; openai?: boolean; anthropic?: boolean };
-      };
-      setCapabilities({
-        gemini: Boolean(body.aiProviders?.gemini),
-        openai: Boolean(body.aiProviders?.openai),
-        anthropic: Boolean(body.aiProviders?.anthropic),
-        supabaseUrl: body.supabaseUrl || getSupabaseConfig().url,
-        hasAnonKey: Boolean(body.hasAnonKey) || getSupabaseConfig().configured,
-      });
-    } catch {
-      // Offline or unreachable
-    }
+    const cfg = getSupabaseConfig();
+    const next = await probeServerCapabilities(fetch, cfg.url, cfg.configured);
+    setCapabilities(next);
   }, []);
 
   useEffect(() => {
@@ -398,14 +386,26 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
     const client = getSupabaseClient();
     if (!client) return;
 
-    client.auth.getSession().then(({ data: sessionData }) => {
-      const activeSession = sessionData.session ?? null;
-      setSession(activeSession);
-      setUser(activeSession?.user ?? null);
-      if (activeSession?.user && navigator.onLine) {
-        void syncAuthenticatedUserWorkspace(activeSession.user);
-      }
-    });
+    client.auth
+      .getSession()
+      .then(({ data: sessionData, error: sessionError }) => {
+        if (sessionError) {
+          setSyncReport((prev) => ({ ...prev, authError: sessionError.message }));
+          return;
+        }
+        const activeSession = sessionData.session ?? null;
+        setSession(activeSession);
+        setUser(activeSession?.user ?? null);
+        if (activeSession?.user && navigator.onLine) {
+          void syncAuthenticatedUserWorkspace(activeSession.user);
+        }
+      })
+      .catch((err) => {
+        setSyncReport((prev) => ({
+          ...prev,
+          authError: err instanceof Error ? err.message : 'Failed to load Supabase session.',
+        }));
+      });
 
     const { data: sub } = client.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession ?? null);
@@ -1086,7 +1086,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
     if (!client || !activeUser) {
       const reason = client
         ? 'Sign in with Supabase Auth to synchronize queued changes.'
-        : 'Supabase anon key is not configured — changes remain saved locally in IndexedDB.';
+        : 'Supabase client key (VITE_SUPABASE_PUBLISHABLE_KEY or VITE_SUPABASE_ANON_KEY) is not configured — changes remain saved locally in IndexedDB.';
       setSyncReport((prev) => ({ ...prev, lastErrors: [reason] }));
       setData((current) => ({
         ...current,
@@ -1176,27 +1176,56 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
   }, [session]);
 
   const signInWithSupabase = useCallback(async (email: string, password: string) => {
+    const cfg = getSupabaseConfig();
     const client = getSupabaseClient();
     if (!client) {
-      return { error: 'Supabase anon key is not configured in this environment.' };
+      return {
+        error:
+          cfg.diagnostic ??
+          'Supabase client key is not configured (expected VITE_SUPABASE_PUBLISHABLE_KEY or VITE_SUPABASE_ANON_KEY).',
+      };
     }
-    const { error } = await client.auth.signInWithPassword({ email, password });
-    return { error: error ? error.message : null };
+    try {
+      const { error } = await client.auth.signInWithPassword({ email, password });
+      return { error: error ? error.message : null };
+    } catch (err) {
+      return {
+        error: err instanceof Error ? err.message : 'Network error signing in with Supabase.',
+      };
+    }
   }, []);
 
   const signUpWithSupabase = useCallback(async (email: string, password: string) => {
+    const cfg = getSupabaseConfig();
     const client = getSupabaseClient();
     if (!client) {
-      return { error: 'Supabase anon key is not configured in this environment.' };
+      return {
+        error:
+          cfg.diagnostic ??
+          'Supabase client key is not configured (expected VITE_SUPABASE_PUBLISHABLE_KEY or VITE_SUPABASE_ANON_KEY).',
+      };
     }
-    const { error } = await client.auth.signUp({ email, password });
-    return { error: error ? error.message : null };
+    try {
+      const { data: signUpData, error } = await client.auth.signUp({ email, password });
+      return {
+        error: error ? error.message : null,
+        sessionCreated: Boolean(signUpData?.session),
+      };
+    } catch (err) {
+      return {
+        error: err instanceof Error ? err.message : 'Network error creating Supabase account.',
+      };
+    }
   }, []);
 
   const signOut = useCallback(async () => {
     const client = getSupabaseClient();
     if (client) {
-      await client.auth.signOut();
+      try {
+        await client.auth.signOut();
+      } catch {
+        // Always clear local session state even if network sign-out fails
+      }
     }
     setSession(null);
     setUser(null);
@@ -1234,6 +1263,9 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       session,
       authMode: supabaseConfig.configured ? 'supabase' : 'local',
       supabaseConfigured: supabaseConfig.configured,
+      supabaseUrl: supabaseConfig.url,
+      supabaseKeySource: supabaseConfig.keySource,
+      supabaseDiagnostic: supabaseConfig.diagnostic,
       syncStatus,
       syncReport,
       capabilities,
@@ -1274,6 +1306,9 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       user,
       session,
       supabaseConfig.configured,
+      supabaseConfig.url,
+      supabaseConfig.keySource,
+      supabaseConfig.diagnostic,
       syncStatus,
       syncReport,
       capabilities,

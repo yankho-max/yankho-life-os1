@@ -1,12 +1,31 @@
 import { GoogleGenAI } from '@google/genai';
 import type { AIProviderAdapter, AIToolDefinition } from '../types.ts';
 
+function resolveGeminiApiKey(): string {
+  return (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+}
+
+function sanitizeErrorMessage(message: string, secret: string): string {
+  if (!secret) return message;
+  return message.split(secret).join('[REDACTED]');
+}
+
+function attachUpstreamStatus(message: string, statusCode: number): Error {
+  const err = new Error(message) as Error & { statusCode?: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
 export class GeminiAdapter implements AIProviderAdapter {
   readonly id = 'gemini' as const;
   readonly defaultModel = 'gemini-helium';
 
   isConfigured(): boolean {
-    return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+    return resolveGeminiApiKey().length > 0;
+  }
+
+  resolveModel(): string {
+    return (process.env.GEMINI_MODEL || '').trim() || this.defaultModel;
   }
 
   async runTurn(input: {
@@ -15,12 +34,17 @@ export class GeminiAdapter implements AIProviderAdapter {
     history: Array<{ role: 'user' | 'assistant'; text: string }>;
     tools: AIToolDefinition[];
   }) {
-    if (!this.isConfigured()) {
-      throw new Error('Gemini API key is not configured in server secrets (GEMINI_API_KEY).');
+    const apiKey = resolveGeminiApiKey();
+    if (!apiKey) {
+      throw attachUpstreamStatus(
+        'Gemini API key is not configured on the server (set GEMINI_API_KEY).',
+        503
+      );
     }
 
+    const model = this.resolveModel();
     const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
 
@@ -40,13 +64,33 @@ export class GeminiAdapter implements AIProviderAdapter {
       parameters: tool.parameters,
     }));
 
-    const interaction = await ai.interactions.create({
-      model: this.defaultModel,
-      input: combinedPrompt,
-      system_instruction: input.systemInstruction,
-      tools: functionTools,
-      store: false,
-    });
+    let interaction: Awaited<ReturnType<typeof ai.interactions.create>>;
+    try {
+      interaction = await ai.interactions.create({
+        model,
+        input: combinedPrompt,
+        system_instruction: input.systemInstruction,
+        tools: functionTools,
+        store: false,
+      });
+    } catch (rawErr) {
+      const upstreamStatus =
+        typeof (rawErr as { status?: unknown })?.status === 'number'
+          ? (rawErr as { status: number }).status
+          : 502;
+      const rawMsg = rawErr instanceof Error ? rawErr.message : 'Gemini request failed.';
+      const safeMsg = sanitizeErrorMessage(rawMsg, apiKey).slice(0, 240);
+      if (upstreamStatus === 429) {
+        throw attachUpstreamStatus(`Gemini rate limit or quota exceeded: ${safeMsg}`, 429);
+      }
+      if (upstreamStatus === 401 || upstreamStatus === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(safeMsg)) {
+        throw attachUpstreamStatus(
+          `Gemini authentication failed (${upstreamStatus}): check GEMINI_API_KEY in server environment variables. ${safeMsg}`,
+          502
+        );
+      }
+      throw attachUpstreamStatus(`Gemini provider error (${upstreamStatus}): ${safeMsg}`, 502);
+    }
 
     const rawCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
     for (const step of interaction.steps ?? []) {
@@ -70,7 +114,7 @@ export class GeminiAdapter implements AIProviderAdapter {
 
     return {
       text,
-      model: this.defaultModel,
+      model,
       rawCalls,
     };
   }

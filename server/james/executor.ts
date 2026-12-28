@@ -5,6 +5,7 @@ import { hasWriteScope } from '../integrations/registry.ts';
 import { getIntegrationsStore, type IntegrationsStore } from '../integrations/vault.ts';
 import { getJamesRepository, type JamesRepository } from './store.ts';
 import type { MemoryCategory, MemoryProvenanceType, PersistentConfirmationRecord } from './types.ts';
+import { resolveServerSupabaseVerifierConfig } from '../security/auth.ts';
 
 export interface ServerExecutionOutcome {
   executed: boolean;
@@ -25,13 +26,12 @@ const VALID_MEMORY_CATEGORIES = new Set<MemoryCategory>([
 ]);
 
 function createScopedSupabaseClient(authorizationHeader: string | undefined) {
-  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-  const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  const verifier = resolveServerSupabaseVerifierConfig();
   const tokenMatch = authorizationHeader?.match(/^Bearer\s+([^\s]+)$/i);
   const token = tokenMatch?.[1];
-  if (!url || !anonKey || !token) return null;
+  if (!verifier.configured || !token) return null;
 
-  return createClient(url, anonKey, {
+  return createClient(verifier.url, verifier.key, {
     auth: { persistSession: false, autoRefreshToken: false },
     global: { headers: { Authorization: `Bearer ${token}` } },
   });
@@ -198,7 +198,7 @@ export async function executeApprovedToolCall(params: {
         executionStatus: 'failed',
         result: null,
         error:
-          'Action was approved, NOT executed on server: Supabase server verifier env (SUPABASE_URL + SUPABASE_ANON_KEY) is not configured. No cloud mutation was performed.',
+          'Action was approved, NOT executed on server: Supabase server verifier env (SUPABASE_URL + SUPABASE_PUBLISHABLE_KEY / SUPABASE_ANON_KEY) is not configured. No cloud mutation was performed.',
         executedAt,
       });
     }

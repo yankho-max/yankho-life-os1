@@ -2,35 +2,31 @@
 
 ## Environment Variables
 Copy `.env.example` and configure securely (never commit real secrets):
-- **Browser-safe (`VITE_*`)**:
+- **Browser-safe (`VITE_*`, baked into `dist/` at Vite build time)**:
   - `VITE_SUPABASE_URL`
-  - `VITE_SUPABASE_ANON_KEY`
+  - `VITE_SUPABASE_PUBLISHABLE_KEY` (preferred; legacy `VITE_SUPABASE_ANON_KEY` is also supported as fallback)
 - **Server-only Supabase**:
   - `SUPABASE_URL`
-  - `SUPABASE_ANON_KEY`
+  - `SUPABASE_PUBLISHABLE_KEY` (or legacy `SUPABASE_ANON_KEY`)
   - `SUPABASE_SERVICE_ROLE_KEY` (required when `NODE_ENV=production` for James, Integrations vault, OAuth states, and persistent confirmations)
 - **Server-only Security & OAuth**:
   - `CREDENTIAL_ENCRYPTION_KEY` (minimum 32 chars / 64-hex AES-256-GCM key; required in production)
   - `SESSION_SECRET` (minimum 16 chars HMAC secret; required in production)
   - `GOOGLE_OAUTH_CLIENT_ID` & `GOOGLE_OAUTH_CLIENT_SECRET` (when enabling Google Calendar OAuth)
-  - `APP_URL` (public base URL used for `/auth/callback` redirect URI and Origin validation)
+  - `APP_URL` (public base URL used for `/auth/callback` redirect URI and Origin validation; on Netlify falls back to `URL` / `DEPLOY_PRIME_URL`)
 - **Server-only AI Providers**:
-  - `GEMINI_API_KEY` (optional `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`)
+  - `GEMINI_API_KEY` (optional `GEMINI_MODEL`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`)
 
 ## Production Runtime Architecture & Hosting Audit
-Yankho Life OS uses a **Vite 8 React SPA + Express 4 (`server.ts`)** full-stack architecture (there is no TanStack Start or Nitro runtime in this repository):
+Yankho Life OS uses a **Vite 8 React SPA + Express 4 (`server/app.ts` / `server.ts`)** full-stack architecture:
 - **`dist/` (Vite + Workbox PWA)**: Static frontend assets, service worker (`dist/sw.js`), and web manifest.
-- **`server.ts` (Express 4 backend)**: Serves `/api/health`, `/api/ai/*`, `/api/james/*`, `/api/integrations/*`, `/auth/callback`, and static `dist/` when `NODE_ENV=production`.
+- **`server/app.ts` + `server.ts` (Express 4 backend)**: Serves `/api/health`, `/api/config/public`, `/api/ai/*`, `/api/james/*`, `/api/integrations/*`, `/auth/callback`, and static `dist/` when `NODE_ENV=production`.
+- **`netlify/functions/api.ts` + `netlify.toml`**: Bridges Express `createApiApp()` to Netlify Functions via `serverless-http` (`node_bundler = "esbuild"`) and force-redirects `/api/*` and `/auth/callback` before the SPA `/* -> /index.html` fallback.
 
-### Netlify (`netlify.toml`) Boundary
-`netlify.toml` is preconfigured strictly for the **static SPA + PWA build**:
-- Build command: `npm run build`
-- Publish directory: `dist`
-- SPA redirect to `/index.html`
-
-`netlify.toml` does **not** run Express API routes (`/api/*`) or the OAuth callback (`/auth/callback`). For full-stack production deployments:
-1. **Recommended**: Run `NODE_ENV=production npm start` (`node server.ts` on **Node v22+**) on a Node-compatible host (e.g. Cloud Run, Railway, Fly.io, Render) that injects the server-only environment variables above and serves both `dist/` and `/api/*`.
-2. **Alternative (Netlify static + external backend)**: Deploy `dist/` to Netlify only if API/OAuth traffic is proxied or routed to an external `server.ts` host with `APP_URL` matching the OAuth redirect URI origin.
+### Netlify Production Checklist
+1. Configure browser build variables in Netlify (`VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`) and trigger a clean build (**Clear cache and deploy site**) so Vite injects them into `dist/`.
+2. Configure server runtime variables in Netlify (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SESSION_SECRET`, `CREDENTIAL_ENCRYPTION_KEY`, `GEMINI_API_KEY`, plus optional `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_OAUTH_*`).
+3. Alternatively, run `NODE_ENV=production npm start` (`node server.ts` on **Node v22+**) on any Node host (Cloud Run, Railway, Fly.io, Render).
 
 ### Production Runtime Requirements & Operational Controls
 - **Native Node v22 TypeScript boot**: `npm start` executes `node server.ts` directly in Node strip-only TS mode (constructor parameter properties are avoided across `server/` so Node v22+ boots without transpile steps).

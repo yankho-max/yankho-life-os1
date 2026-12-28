@@ -4,7 +4,14 @@ import { useOS } from '../lib/store.tsx';
 import { inputClass, labelClass, primaryBtnClass } from './ModulePrimitives.tsx';
 
 export function AuthGateModal({ onClose }: { onClose: () => void }) {
-  const { signInWithSupabase, signUpWithSupabase, supabaseConfigured } = useOS();
+  const {
+    signInWithSupabase,
+    signUpWithSupabase,
+    supabaseConfigured,
+    supabaseDiagnostic,
+    supabaseUrl,
+    capabilities,
+  } = useOS();
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -17,19 +24,27 @@ export function AuthGateModal({ onClose }: { onClose: () => void }) {
     setError(null);
     setMessage(null);
     setBusy(true);
-    const result =
-      mode === 'signin'
-        ? await signInWithSupabase(email.trim(), password)
-        : await signUpWithSupabase(email.trim(), password);
+    if (mode === 'signin') {
+      const result = await signInWithSupabase(email.trim(), password);
+      setBusy(false);
+      if (result.error) {
+        setError(result.error);
+        return;
+      }
+      onClose();
+      return;
+    }
+
+    const result = await signUpWithSupabase(email.trim(), password);
     setBusy(false);
     if (result.error) {
       setError(result.error);
       return;
     }
-    if (mode === 'signup') {
-      setMessage('Account created. Check your email to confirm sign-in.');
-    } else {
+    if (result.sessionCreated) {
       onClose();
+    } else {
+      setMessage('Account created. Check your email to confirm sign-in.');
     }
   };
 
@@ -42,7 +57,7 @@ export function AuthGateModal({ onClose }: { onClose: () => void }) {
               {mode === 'signin' ? 'Sign in to Supabase' : 'Create Workspace Account'}
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Connect to project zkqyiqnhigzpfaozygvj for cloud auth and sync.
+              Connect to <span className="font-mono">{supabaseUrl}</span> for cloud auth and sync.
             </p>
           </div>
           <button
@@ -56,8 +71,21 @@ export function AuthGateModal({ onClose }: { onClose: () => void }) {
         </div>
 
         {!supabaseConfigured ? (
-          <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
-            Cloud authentication requires <code>VITE_SUPABASE_ANON_KEY</code> to be configured in your environment variables before signing in. Your workspace continues saving locally in IndexedDB.
+          <div className="space-y-3">
+            <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4 text-xs text-amber-900 dark:text-amber-200 leading-relaxed space-y-2">
+              <p>
+                {supabaseDiagnostic ??
+                  'Cloud authentication requires VITE_SUPABASE_PUBLISHABLE_KEY (or legacy VITE_SUPABASE_ANON_KEY) to be configured in your build environment before signing in.'}
+              </p>
+              {capabilities.status === 'connected' && (capabilities.hasPublishableKey || capabilities.hasAnonKey) && (
+                <p className="font-medium">
+                  Note: The server detected a Supabase public key, so this browser bundle was built before the client variable was present. Trigger a fresh production build/redeploy with build cache cleared.
+                </p>
+              )}
+              <p className="text-amber-800 dark:text-amber-300">
+                Your workspace continues saving offline in IndexedDB until cloud auth is enabled.
+              </p>
+            </div>
           </div>
         ) : (
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">

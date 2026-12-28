@@ -14,6 +14,7 @@ import {
   detectMissingOrInconsistentLogs,
   formatDurationShort,
 } from '../lib/activityEngine.ts';
+import { readJsonResponseSafely } from '../lib/diagnostics.ts';
 import { useOS } from '../lib/store.tsx';
 import type { ActivityType, CurrencyCode, Priority } from '../types/os.ts';
 import {
@@ -216,7 +217,25 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         }),
       });
 
-      const body = (await response.json()) as {
+      const parsed = await readJsonResponseSafely(response, '/api/ai/chat');
+      if (!parsed.ok) {
+        logAIExecution({
+          agentRole: agent,
+          provider,
+          model: 'unavailable',
+          promptSummary: trimmed.slice(0, 120),
+          toolNames: [],
+          status: 'error',
+          errorMessage: parsed.error,
+        });
+        setMessages((prev) => [
+          ...prev,
+          { id: crypto.randomUUID(), role: 'assistant', text: parsed.error, isError: true },
+        ]);
+        return;
+      }
+
+      const body = parsed.data as {
         text?: string;
         model?: string;
         provider?: string;
@@ -334,7 +353,12 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
           decision: 'approve',
         }),
       });
-      const confirmBody = (await confirmRes.json()) as {
+      const parsedConfirm = await readJsonResponseSafely(confirmRes, '/api/ai/confirm');
+      if (!parsedConfirm.ok) {
+        setCallError(msgId, call.id, parsedConfirm.error);
+        return;
+      }
+      const confirmBody = parsedConfirm.data as {
         toolName?: string;
         arguments?: Record<string, unknown>;
         executed?: boolean;
@@ -565,9 +589,15 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
             className={`${inputClass} text-xs min-h-[36px]`}
             aria-label="AI provider"
           >
-            <option value="gemini">Gemini ({capabilities.gemini ? 'ready' : 'unset'})</option>
-            <option value="openai">OpenAI ({capabilities.openai ? 'ready' : 'unset'})</option>
-            <option value="anthropic">Anthropic ({capabilities.anthropic ? 'ready' : 'unset'})</option>
+            <option value="gemini">
+              Gemini ({capabilities.status === 'unreachable' ? 'backend unreachable' : capabilities.gemini ? 'ready' : 'unset'})
+            </option>
+            <option value="openai">
+              OpenAI ({capabilities.status === 'unreachable' ? 'backend unreachable' : capabilities.openai ? 'ready' : 'unset'})
+            </option>
+            <option value="anthropic">
+              Anthropic ({capabilities.status === 'unreachable' ? 'backend unreachable' : capabilities.anthropic ? 'ready' : 'unset'})
+            </option>
           </select>
         </div>
 
@@ -577,11 +607,29 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                 Ask about your stored tasks, courses, GPA, finances, goals, or projects. State-changing tool proposals always wait for your explicit approval before executing.
               </p>
-              {!selectedReady && (
-                <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
-                  The {provider} server key is not currently set in Settings → Secrets. You can still run a live local briefing from your workspace records below.
+              {capabilities.status === 'unreachable' ? (
+                <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed space-y-1">
+                  <p className="font-medium">
+                    AI backend routes (/api/*) are currently unreachable.
+                  </p>
+                  {capabilities.statusError && <p>{capabilities.statusError}</p>}
+                  <p>
+                    You can still generate a local deterministic briefing from your stored workspace data below (no simulated AI is substituted).
+                  </p>
                 </div>
-              )}
+              ) : capabilities.status === 'connected' && !selectedReady ? (
+                <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                  The server backend is reachable, but{' '}
+                  <span className="font-mono">
+                    {provider === 'gemini'
+                      ? 'GEMINI_API_KEY'
+                      : provider === 'openai'
+                      ? 'OPENAI_API_KEY'
+                      : 'ANTHROPIC_API_KEY'}
+                  </span>{' '}
+                  is not set in the server environment. You can still run a live local deterministic briefing from your workspace records below.
+                </div>
+              ) : null}
               <button type="button" onClick={runLocalBriefing} className={`${secondaryBtnClass} w-full`}>
                 Generate Local Daily Briefing
               </button>

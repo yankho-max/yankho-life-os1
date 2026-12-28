@@ -173,7 +173,12 @@ export function resetOAuthStateStoreForTests(): void {
 }
 
 export function getAppUrl(): string {
-  const raw = (process.env.APP_URL || 'http://localhost:3000').trim();
+  const raw = (
+    process.env.APP_URL ||
+    process.env.URL ||
+    process.env.DEPLOY_PRIME_URL ||
+    'http://localhost:3000'
+  ).trim();
   return raw.replace(/\/+$/, '');
 }
 

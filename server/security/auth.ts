@@ -25,6 +25,34 @@ export type RequestAuthenticator = (input: {
   workspaceId: string;
 }) => Promise<AuthCheckResult>;
 
+export interface ServerSupabaseVerifierConfig {
+  url: string;
+  key: string;
+  keySource: 'publishable' | 'anon' | 'missing';
+  configured: boolean;
+}
+
+export function resolveServerSupabaseVerifierConfig(
+  env: Record<string, string | undefined> = process.env
+): ServerSupabaseVerifierConfig {
+  const url = (env.SUPABASE_URL || env.VITE_SUPABASE_URL || '').trim();
+  const publishable = (env.SUPABASE_PUBLISHABLE_KEY || env.VITE_SUPABASE_PUBLISHABLE_KEY || '').trim();
+  const anon = (env.SUPABASE_ANON_KEY || env.VITE_SUPABASE_ANON_KEY || '').trim();
+  const key = publishable || anon;
+  const keySource: ServerSupabaseVerifierConfig['keySource'] = publishable
+    ? 'publishable'
+    : anon
+    ? 'anon'
+    : 'missing';
+
+  return {
+    url,
+    key,
+    keySource,
+    configured: Boolean(url && key),
+  };
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function extractBearerToken(header: string | undefined): string | null {
@@ -46,19 +74,18 @@ export const verifySupabaseWorkspaceAuth: RequestAuthenticator = async ({
     return { ok: false, status: 400, error: 'A valid workspaceId UUID is required.' };
   }
 
-  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-  const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim();
-
-  if (!supabaseUrl || !anonKey) {
+  const verifier = resolveServerSupabaseVerifierConfig();
+  if (!verifier.configured) {
     return {
       ok: false,
       status: 503,
-      error: 'Server authentication verifier is not configured (missing SUPABASE_URL or SUPABASE_ANON_KEY).',
+      error:
+        'Server authentication verifier is not configured (missing SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY / SUPABASE_ANON_KEY).',
     };
   }
 
   // Scope client to the caller's JWT so RLS enforces workspace isolation directly.
-  const client = createClient(supabaseUrl, anonKey, {
+  const client = createClient(verifier.url, verifier.key, {
     auth: { persistSession: false, autoRefreshToken: false },
     global: { headers: { Authorization: `Bearer ${token}` } },
   });

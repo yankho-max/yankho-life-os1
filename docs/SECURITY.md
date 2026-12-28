@@ -1,8 +1,8 @@
 # Security Model — Yankho Life OS
 
 1. **Zero secrets in client bundle**:
-   - Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are exposed to the browser bundle (`src/`).
-   - `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CREDENTIAL_ENCRYPTION_KEY`, `SESSION_SECRET`, and OAuth client secrets (`GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, etc.) remain strictly server-side (`process.env`).
+   - Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (or legacy `VITE_SUPABASE_ANON_KEY`) are exposed to the browser bundle (`src/`).
+   - `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_ANON_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CREDENTIAL_ENCRYPTION_KEY`, `SESSION_SECRET`, and OAuth client secrets (`GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, etc.) remain strictly server-side (`process.env`).
 2. **Row Level Security & Ownership Isolation (All 44 Application Tables RLS-Enabled)**:
    - Workspace access authorizes strictly via `public.workspace_members` and `auth.uid()`.
    - User-editable JWT metadata (`user_metadata`) is never trusted for access control.

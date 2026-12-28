@@ -1,11 +1,21 @@
 import type { AIProviderAdapter, AIToolDefinition } from '../types.ts';
 
+function resolveOpenAIKey(): string {
+  return (process.env.OPENAI_API_KEY || '').trim();
+}
+
+function attachStatusError(message: string, statusCode: number): Error {
+  const err = new Error(message) as Error & { statusCode?: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
 export class OpenAIAdapter implements AIProviderAdapter {
   readonly id = 'openai' as const;
   readonly defaultModel = 'gpt-4o-mini';
 
   isConfigured(): boolean {
-    return Boolean(process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim().length > 0);
+    return resolveOpenAIKey().length > 0;
   }
 
   async runTurn(input: {
@@ -14,8 +24,9 @@ export class OpenAIAdapter implements AIProviderAdapter {
     history: Array<{ role: 'user' | 'assistant'; text: string }>;
     tools: AIToolDefinition[];
   }) {
-    if (!this.isConfigured()) {
-      throw new Error('OpenAI API key is not configured in server secrets (OPENAI_API_KEY).');
+    const apiKey = resolveOpenAIKey();
+    if (!apiKey) {
+      throw attachStatusError('OpenAI API key is not configured on the server (set OPENAI_API_KEY).', 503);
     }
 
     const messages = [
@@ -24,29 +35,38 @@ export class OpenAIAdapter implements AIProviderAdapter {
       { role: 'user', content: input.prompt },
     ];
 
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: this.defaultModel,
-        messages,
-        tools: input.tools.map((tool) => ({
-          type: 'function',
-          function: {
-            name: tool.name,
-            description: tool.description,
-            parameters: tool.parameters,
-          },
-        })),
-      }),
-    });
+    let response: Response;
+    try {
+      response = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: this.defaultModel,
+          messages,
+          tools: input.tools.map((tool) => ({
+            type: 'function',
+            function: {
+              name: tool.name,
+              description: tool.description,
+              parameters: tool.parameters,
+            },
+          })),
+        }),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network error reaching OpenAI API.';
+      throw attachStatusError(`OpenAI connection error: ${msg}`, 502);
+    }
 
     if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`OpenAI request failed (${response.status}): ${errText.slice(0, 200)}`);
+      const errText = (await response.text()).split(apiKey).join('[REDACTED]').slice(0, 200);
+      throw attachStatusError(
+        `OpenAI request failed (${response.status}): ${errText}`,
+        response.status === 429 ? 429 : 502
+      );
     }
 
     const payload = (await response.json()) as {

@@ -65,6 +65,27 @@ export function getProviderAvailability() {
   };
 }
 
+export function getProviderDiagnostics() {
+  const geminiAdapter = adapters.get('gemini') as GeminiAdapter | undefined;
+  return {
+    gemini: {
+      configured: geminiAdapter?.isConfigured() ?? false,
+      envVar: 'GEMINI_API_KEY',
+      model: geminiAdapter?.resolveModel() ?? 'gemini-helium',
+    },
+    openai: {
+      configured: adapters.get('openai')?.isConfigured() ?? false,
+      envVar: 'OPENAI_API_KEY',
+      model: adapters.get('openai')?.defaultModel ?? 'gpt-4o-mini',
+    },
+    anthropic: {
+      configured: adapters.get('anthropic')?.isConfigured() ?? false,
+      envVar: 'ANTHROPIC_API_KEY',
+      model: adapters.get('anthropic')?.defaultModel ?? 'claude-3-5-sonnet-latest',
+    },
+  };
+}
+
 export async function runOrchestratorTurn(
   req: ChatTurnRequest,
   principal: { userId: string; workspaceId: string; role: string }
@@ -75,8 +96,14 @@ export async function runOrchestratorTurn(
     throw new Error(`Unsupported AI provider: ${req.provider}`);
   }
   if (!adapter.isConfigured()) {
+    const expectedEnv =
+      req.provider === 'gemini'
+        ? 'GEMINI_API_KEY'
+        : req.provider === 'openai'
+        ? 'OPENAI_API_KEY'
+        : 'ANTHROPIC_API_KEY';
     const err = new Error(
-      `${req.provider.toUpperCase()} API key is not configured on the server. Add it in Settings → Secrets.`
+      `${req.provider.toUpperCase()} API key is not configured on the server (${expectedEnv}).`
     );
     (err as Error & { statusCode?: number }).statusCode = 503;
     throw err;

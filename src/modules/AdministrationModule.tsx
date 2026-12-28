@@ -26,6 +26,8 @@ export function AdministrationModule({
     data,
     user,
     supabaseConfigured,
+    supabaseKeySource,
+    supabaseDiagnostic,
     syncStatus,
     syncReport,
     capabilities,
@@ -178,12 +180,45 @@ export function AdministrationModule({
               </dd>
             </div>
             <div className="py-2.5 flex justify-between gap-4">
+              <dt className="text-slate-500 dark:text-slate-400">Supabase Client Key</dt>
+              <dd className="font-mono text-slate-900 dark:text-slate-100">
+                {supabaseKeySource === 'publishable'
+                  ? 'Configured (publishable)'
+                  : supabaseKeySource === 'anon'
+                  ? 'Configured (legacy anon)'
+                  : 'Missing (VITE_SUPABASE_PUBLISHABLE_KEY / VITE_SUPABASE_ANON_KEY)'}
+              </dd>
+            </div>
+            <div className="py-2.5 flex justify-between gap-4">
+              <dt className="text-slate-500 dark:text-slate-400">Backend API</dt>
+              <dd className="font-mono text-slate-900 dark:text-slate-100">
+                {capabilities.status === 'connected'
+                  ? 'Connected (/api/*)'
+                  : capabilities.status === 'checking'
+                  ? 'Checking...'
+                  : 'Unreachable / Static-only'}
+              </dd>
+            </div>
+            <div className="py-2.5 flex justify-between gap-4">
               <dt className="text-slate-500 dark:text-slate-400">Server AI Providers</dt>
               <dd className="font-mono text-slate-800 dark:text-slate-200">
-                Gemini: {capabilities.gemini ? 'ready' : 'not set'} · OpenAI: {capabilities.openai ? 'ready' : 'not set'} · Anthropic: {capabilities.anthropic ? 'ready' : 'not set'}
+                {capabilities.status === 'unreachable'
+                  ? 'Unavailable (backend /api/* unreachable)'
+                  : `Gemini: ${capabilities.gemini ? 'ready' : 'not set'} · OpenAI: ${capabilities.openai ? 'ready' : 'not set'} · Anthropic: ${capabilities.anthropic ? 'ready' : 'not set'}`}
               </dd>
             </div>
           </dl>
+          {supabaseDiagnostic && (
+            <div className="mt-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+              {supabaseDiagnostic}
+            </div>
+          )}
+          {capabilities.status === 'unreachable' && capabilities.statusError && (
+            <div className="mt-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed space-y-1">
+              <p className="font-medium">Backend API diagnostic: {capabilities.statusError}</p>
+              {capabilities.hostingHint && <p>{capabilities.hostingHint}</p>}
+            </div>
+          )}
           {(syncReport.authError || syncReport.lastErrors.length > 0) && (
             <div className="mt-3 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/20 p-3 text-xs text-rose-800 dark:text-rose-200 space-y-1">
               {syncReport.authError && <p className="font-medium">Auth error: {syncReport.authError}</p>}
