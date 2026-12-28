@@ -8,6 +8,27 @@ const STATE_KEY = 'workspace_state_v1';
 
 export const DEFAULT_WORKSPACE_ID = '00000000-0000-4000-8000-000000000001';
 
+export function createDefaultActivityPreferences(now = new Date().toISOString()) {
+  let timezone = 'UTC';
+  try {
+    timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    timezone = 'UTC';
+  }
+  return {
+    timezone,
+    sleepTargetMinutes: 480,
+    studyDailyTargetMinutes: 180,
+    pomodoroWorkMinutes: 25,
+    pomodoroBreakMinutes: 5,
+    pomodoroLongBreakMinutes: 15,
+    preventDuplicateActive: true,
+    alertsEnabled: false,
+    soundEnabled: false,
+    updatedAt: now,
+  };
+}
+
 export function createEmptyWorkspaceData(ownerName = 'Yankho'): WorkspaceData {
   const now = new Date().toISOString();
   return {
@@ -37,6 +58,9 @@ export function createEmptyWorkspaceData(ownerName = 'Yankho'): WorkspaceData {
     knowledgeNotes: [],
     experiences: [],
     automationRules: [],
+    activities: [],
+    activityRevisions: [],
+    activityPreferences: createDefaultActivityPreferences(now),
     aiLogs: [],
     auditEvents: [],
     syncQueue: [],

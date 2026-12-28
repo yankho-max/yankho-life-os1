@@ -1,6 +1,12 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { detectConflict, getRetryDelayMs } from './sync.ts';
 import type {
+  ActivityCaptureMethod,
+  ActivityMetadata,
+  ActivityRecord,
+  ActivitySourceClass,
+  ActivityStatus,
+  ActivityType,
   AIExecutionLog,
   Assessment,
   CareerItem,
@@ -41,6 +47,8 @@ export type SyncCollectionKey =
   | 'knowledgeNotes'
   | 'experiences'
   | 'automationRules'
+  | 'activities'
+  | 'activityRevisions'
   | 'aiLogs';
 
 export interface TableMapping<T extends Record<string, unknown> = Record<string, unknown>> {
@@ -154,6 +162,24 @@ export const TABLE_COLUMN_CONTRACTS: Record<string, readonly string[]> = {
   'intelligence.execution_logs': [
     'id', 'workspace_id', 'user_id', 'agent_role', 'provider', 'model',
     'prompt_summary', 'tool_calls', 'status', 'error_message', 'created_at',
+  ],
+  // Migration 0009 tables (pending live apply)
+  'activity.records': [
+    'id', 'workspace_id', 'user_id', 'activity_type', 'title',
+    'context_module', 'context_ref_id', 'started_at', 'ended_at',
+    'duration_seconds', 'status', 'capture_method', 'source_class',
+    'quality_rating', 'notes', 'original_started_at', 'original_ended_at',
+    'metadata', 'version', 'created_at', 'updated_at', 'deleted_at',
+  ],
+  'activity.revisions': [
+    'id', 'workspace_id', 'activity_id', 'edited_by', 'reason',
+    'previous_snapshot', 'next_snapshot', 'created_at',
+  ],
+  'activity.preferences': [
+    'workspace_id', 'user_id', 'timezone', 'sleep_target_minutes',
+    'study_daily_target_minutes', 'pomodoro_work_minutes',
+    'pomodoro_break_minutes', 'pomodoro_long_break_minutes',
+    'prevent_duplicate_active', 'alerts_enabled', 'sound_enabled', 'updated_at',
   ],
 };
 
@@ -848,6 +874,92 @@ export const COLLECTION_MAPPINGS: Record<SyncCollectionKey, TableMapping<Record<
       updatedAt: asString(r.updated_at),
     }),
   },
+  activities: {
+    schema: 'activity',
+    table: 'records',
+    primaryKey: 'id',
+    actorColumn: 'user_id',
+    hasDeletedAt: true,
+    hasUpdatedAt: true,
+    isAppendOnly: false,
+    toRemote: (l, ws, uid) => ({
+      id: l.id,
+      workspace_id: ws,
+      user_id: asNullableString(l.userId) ?? uid,
+      activity_type: asString(l.activityType, 'custom'),
+      title: asString(l.title, 'Activity').slice(0, 240),
+      context_module: asNullableString(l.contextModule),
+      context_ref_id: asNullableString(l.contextRefId),
+      started_at: asString(l.startedAt),
+      ended_at: asNullableString(l.endedAt),
+      duration_seconds: Math.max(0, Math.min(604800, Math.round(asNumber(l.durationSeconds, 0)))),
+      status: asString(l.status, 'active'),
+      capture_method: asString(l.captureMethod, 'timer'),
+      source_class: asString(l.sourceClass, 'timer_derived'),
+      quality_rating:
+        asNullableNumber(l.qualityRating) !== null
+          ? Math.max(1, Math.min(5, Math.round(asNumber(l.qualityRating, 3))))
+          : null,
+      notes: asString(l.notes),
+      original_started_at: asString(l.originalStartedAt) || asString(l.startedAt),
+      original_ended_at: asNullableString(l.originalEndedAt),
+      metadata: asRecord(l.metadata),
+      version: Math.max(1, Math.round(asNumber(l.version, 1))),
+      updated_at: asString(l.updatedAt),
+    }),
+    fromRemote: (r) => ({
+      id: asString(r.id),
+      workspaceId: asString(r.workspace_id),
+      userId: asNullableString(r.user_id),
+      activityType: asString(r.activity_type, 'custom') as ActivityType,
+      title: asString(r.title),
+      contextModule: asNullableString(r.context_module) as ModuleSlug | null,
+      contextRefId: asNullableString(r.context_ref_id),
+      startedAt: asString(r.started_at),
+      endedAt: asNullableString(r.ended_at),
+      durationSeconds: Math.max(0, Math.round(asNumber(r.duration_seconds, 0))),
+      status: asString(r.status, 'completed') as ActivityStatus,
+      captureMethod: asString(r.capture_method, 'timer') as ActivityCaptureMethod,
+      sourceClass: asString(r.source_class, 'timer_derived') as ActivitySourceClass,
+      qualityRating: asNullableNumber(r.quality_rating),
+      notes: asString(r.notes),
+      originalStartedAt: asString(r.original_started_at) || asString(r.started_at),
+      originalEndedAt: asNullableString(r.original_ended_at),
+      metadata: asRecord(r.metadata) as ActivityMetadata,
+      version: Math.max(1, Math.round(asNumber(r.version, 1))),
+      createdAt: asString(r.created_at),
+      updatedAt: asString(r.updated_at),
+    }),
+  },
+  activityRevisions: {
+    schema: 'activity',
+    table: 'revisions',
+    primaryKey: 'id',
+    actorColumn: 'edited_by',
+    hasDeletedAt: false,
+    hasUpdatedAt: false,
+    isAppendOnly: true,
+    toRemote: (l, ws, uid) => ({
+      id: l.id,
+      workspace_id: ws,
+      activity_id: asString(l.activityId),
+      edited_by: asNullableString(l.editedBy) ?? uid,
+      reason: asString(l.reason).slice(0, 500),
+      previous_snapshot: asRecord(l.previousSnapshot),
+      next_snapshot: asRecord(l.nextSnapshot),
+    }),
+    fromRemote: (r) => ({
+      id: asString(r.id),
+      workspaceId: asString(r.workspace_id),
+      activityId: asString(r.activity_id),
+      editedBy: asNullableString(r.edited_by),
+      reason: asString(r.reason),
+      previousSnapshot: asRecord(r.previous_snapshot),
+      nextSnapshot: asRecord(r.next_snapshot),
+      createdAt: asString(r.created_at),
+      updatedAt: asString(r.created_at),
+    }),
+  },
   aiLogs: {
     schema: 'intelligence',
     table: 'execution_logs',
@@ -1287,3 +1399,55 @@ export async function pullAuthenticatedWorkspace(params: {
     loadedTables,
   };
 }
+
+export interface ActivityPageQuery {
+  client: SupabaseClient;
+  workspaceId: string;
+  fromIso?: string;
+  toIso?: string;
+  activityType?: ActivityType;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ActivityPageResult {
+  rows: ActivityRecord[];
+  error: string | null;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
+/**
+ * Efficient paginated loader for activity.records so UI views never download
+ * the entire historical activity ledger on every screen load.
+ */
+export async function fetchActivityPage(params: ActivityPageQuery): Promise<ActivityPageResult> {
+  const limit = Math.max(1, Math.min(200, Math.floor(params.limit ?? 50)));
+  const offset = Math.max(0, Math.floor(params.offset ?? 0));
+  const mapping = COLLECTION_MAPPINGS.activities;
+
+  let query = getTable(params.client, mapping.schema, mapping.table)
+    .select('*')
+    .eq('workspace_id', params.workspaceId)
+    .is('deleted_at', null)
+    .order('started_at', { ascending: false })
+    .range(offset, offset + limit);
+
+  if (params.fromIso) query = query.gte('started_at', params.fromIso);
+  if (params.toIso) query = query.lte('started_at', params.toIso);
+  if (params.activityType) query = query.eq('activity_type', params.activityType);
+
+  const res = await query;
+  if (res.error) {
+    return { rows: [], error: res.error.message, limit, offset, hasMore: false };
+  }
+  const raw = Array.isArray(res.data) ? res.data : [];
+  const hasMore = raw.length > limit;
+  const pageRows = raw
+    .slice(0, limit)
+    .map((r) => mapping.fromRemote(r as Record<string, unknown>) as unknown as ActivityRecord);
+
+  return { rows: pageRows, error: null, limit, offset, hasMore };
+}
+

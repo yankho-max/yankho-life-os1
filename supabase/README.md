@@ -54,9 +54,12 @@ Custom-schema tables (`0003`–`0005`):
 6. **`0008_integrations_and_context.sql`** *(pending live apply)*:
    - Creates `integrations` schema (`providers` seeded with 6 providers, `connections`, `credential_vault`, `permission_grants`, `sync_cursors`, `sync_history`, `external_records`, `webhook_subscriptions`, append-only `audit_events`) with RLS enabled on every table.
    - `integrations.credential_vault` has **zero `public`/`anon`/`authenticated` grants** (strictly server-side `service_role` only).
+7. **`0009_activity_capture_and_timers.sql`** *(pending live apply)*:
+   - Creates `activity` schema (`records`, append-only `revisions`, `preferences`) with RLS enforcing workspace membership via `core.is_workspace_member(workspace_id)` and user ownership (`user_id = auth.uid()` / `edited_by = auth.uid()`).
+   - Adds partial and composite B-tree indexes for paginated timelines, activity-type analytics, module linkage, and active/paused timers.
 
-## Compatibility Verification Required Before Applying `0003`–`0008`
-Migrations `0001` and `0002` are **not** stored in this workspace and no live DB credentials are configured here. Before running `0003`–`0008` in the live Supabase SQL Editor:
+## Compatibility Verification Required Before Applying `0003`–`0009`
+Migrations `0001` and `0002` are **not** stored in this workspace and no live DB credentials are configured here. Before running `0003`–`0009` in the live Supabase SQL Editor:
 1. Inspect existing `CHECK` and `UNIQUE` constraints on `public.*`:
    ```sql
    select conrelid::regclass as table_name, conname, pg_get_constraintdef(oid)
@@ -68,6 +71,6 @@ Migrations `0001` and `0002` are **not** stored in this workspace and no live DB
 2. Verify `public.workspaces.id` is `uuid`, and `public.workspace_members` has `workspace_id` (`uuid`), `user_id` (`uuid`), and `role` (`text` or enum containing `'owner'`/`'admin'`).
 3. Verify `public.tasks.status` accepts `'todo'`, `'in_progress'`, `'done'` and `public.goals.status` / `public.habits.cadence` match the app enums.
 4. Verify `public.daily_plans` and `public.habit_entries` unique constraints match offline upsert behavior (`onConflict: 'id'`).
-5. Run `0003` → `0004` → `0005` → `0006` → `0007` → `0008` in order inside a staging branch or transaction first.
-6. Expose schemas in **Supabase Dashboard → Settings → API → Exposed schemas**: `public, core, academics, finance, projects, wellness, life, knowledge, automation, intelligence, audit, james, integrations`.
+5. Run `0003` → `0004` → `0005` → `0006` → `0007` → `0008` → `0009` in order inside a staging branch or transaction first.
+6. Expose schemas in **Supabase Dashboard → Settings → API → Exposed schemas**: `public, core, academics, finance, projects, wellness, life, knowledge, automation, intelligence, audit, james, integrations, activity`.
 7. Re-run Supabase Security & Performance Advisors afterward.

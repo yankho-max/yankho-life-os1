@@ -121,6 +121,19 @@ export async function buildUnifiedContext(params: {
       confidence: 1,
     });
   }
+  if (snap.activitySummary && typeof snap.activitySummary === 'object') {
+    derivedMetrics += 1;
+    items.push({
+      id: 'metric:activitySummary',
+      sourceClass: 'derived_metric',
+      provider: 'yankho_life_os',
+      sourceRef: 'activity.records',
+      title: 'Activity, sleep & study summary (observational)',
+      content: JSON.stringify(snap.activitySummary).slice(0, 2500),
+      timestamp: generatedAt,
+      confidence: 1,
+    });
+  }
 
   // 3. Connected external provider records (read-only authorized sources with read_enabled=true)
   const connections = await intStore.listConnections(params.workspaceId);

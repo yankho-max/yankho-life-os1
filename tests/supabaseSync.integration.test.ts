@@ -19,6 +19,7 @@ const APPEND_ONLY_TABLES = new Set([
   'core.idempotency_keys',
   'intelligence.execution_logs',
   'audit.events',
+  'activity.revisions',
 ]);
 
 interface MockDB {
@@ -359,6 +360,21 @@ function buildFixtureMap(): Record<SyncCollectionKey, Record<string, unknown>> {
       actionSummary: 'Summarize tasks and finances', isEnabled: true, lastRunAt: null,
       createdAt: ts, updatedAt: ts,
     },
+    activities: {
+      id: ID_1, workspaceId: WS_ID, userId: USER_ID, activityType: 'study',
+      title: 'CS301 Algorithms revision', contextModule: 'academics', contextRefId: COURSE_ID,
+      startedAt: '2026-12-27T08:00:00.000Z', endedAt: '2026-12-27T09:30:00.000Z',
+      durationSeconds: 5400, status: 'completed', captureMethod: 'timer',
+      sourceClass: 'timer_derived', qualityRating: 4, notes: 'Graph proofs',
+      originalStartedAt: '2026-12-27T08:00:00.000Z', originalEndedAt: '2026-12-27T09:30:00.000Z',
+      metadata: { timerMode: 'focus', plannedMinutes: 90 }, version: 1,
+      createdAt: ts, updatedAt: ts,
+    },
+    activityRevisions: {
+      id: ID_2, workspaceId: WS_ID, activityId: ID_1, editedBy: USER_ID,
+      reason: 'Adjusted wake time', previousSnapshot: { durationSeconds: 5400 },
+      nextSnapshot: { durationSeconds: 5400 }, createdAt: ts, updatedAt: ts,
+    },
     aiLogs: {
       id: ID_1, workspaceId: WS_ID, agentRole: 'orchestrator', provider: 'gemini',
       model: 'gemini-3-flash', promptSummary: 'Daily summary', toolNames: ['create_task'],
@@ -367,7 +383,7 @@ function buildFixtureMap(): Record<SyncCollectionKey, Record<string, unknown>> {
   };
 }
 
-describe('Strict schema-contract reconciliation (all 18 collections + settings)', () => {
+describe('Strict schema-contract reconciliation (all 20 collections + settings)', () => {
   it('strict mock rejects nonexistent columns (e.g. deleted_at on public.tasks)', async () => {
     const { client } = createSchemaStrictMockSupabase();
     const bad = await client.from('tasks').select('*').is('deleted_at', null);
@@ -402,7 +418,7 @@ describe('Strict schema-contract reconciliation (all 18 collections + settings)'
     }
   });
 
-  it('round-trips ALL 18 collections + workspace_settings cleanly through push, pull, and delete with zero schema errors', async () => {
+  it('round-trips ALL 20 collections + workspace_settings cleanly through push, pull, and delete with zero schema errors', async () => {
     const { client, db } = createSchemaStrictMockSupabase();
     const fixtures = buildFixtureMap();
     const ts = '2026-12-27T10:00:00.000Z';

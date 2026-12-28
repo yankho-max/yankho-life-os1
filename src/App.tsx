@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
-import { Moon, Sparkles, Sun } from 'lucide-react';
+import { Moon, Sparkles, Sun, Timer } from 'lucide-react';
 import { getModuleBySlug } from './lib/modules.ts';
 import { OSProvider, useOS } from './lib/store.tsx';
 import type { ModuleSlug } from './types/os.ts';
+import { ActiveTimerBar } from './components/ActiveTimerBar.tsx';
 import { AuthGateModal } from './components/AuthGateModal.tsx';
 import { IntelligencePanel } from './components/IntelligencePanel.tsx';
 import { MobileNav } from './components/MobileNav.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
+import { QuickCaptureModal } from './components/QuickCaptureModal.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { CommandCentre } from './modules/CommandCentre.tsx';
 import { GoalsModule } from './modules/GoalsModule.tsx';
@@ -29,12 +31,16 @@ function WorkspaceShell() {
   const [activeModule, setActiveModule] = useState<ModuleSlug>('command-centre');
   const [aiOpen, setAiOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
+  const [captureOpen, setCaptureOpen] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setAiOpen((prev) => !prev);
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        setCaptureOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -93,6 +99,7 @@ function WorkspaceShell() {
         enabledModules={data.settings.enabledModules}
         onSelect={setActiveModule}
         onOpenAI={() => setAiOpen(true)}
+        onOpenCapture={() => setCaptureOpen(true)}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
@@ -121,6 +128,14 @@ function WorkspaceShell() {
             </button>
             <button
               type="button"
+              onClick={() => setCaptureOpen(true)}
+              aria-label="Open Quick Capture"
+              className="md:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg bg-blue-600 text-white cursor-pointer"
+            >
+              <Timer className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => setAiOpen(true)}
               aria-label="Open Yankho Intelligence"
               className="md:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-blue-600 dark:text-blue-400 cursor-pointer"
@@ -129,6 +144,8 @@ function WorkspaceShell() {
             </button>
           </div>
         </header>
+
+        <ActiveTimerBar />
 
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-24 md:pb-12 max-w-7xl w-full mx-auto">
           {renderModule()}
@@ -139,8 +156,10 @@ function WorkspaceShell() {
         activeModule={activeModule}
         enabledModules={data.settings.enabledModules}
         onSelect={setActiveModule}
+        onOpenCapture={() => setCaptureOpen(true)}
       />
 
+      {captureOpen && <QuickCaptureModal onClose={() => setCaptureOpen(false)} />}
       {aiOpen && <IntelligencePanel onClose={() => setAiOpen(false)} />}
       {authOpen && <AuthGateModal onClose={() => setAuthOpen(false)} />}
       <OfflineIndicator />

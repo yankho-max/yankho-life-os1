@@ -7,8 +7,15 @@ import {
   todayISO,
 } from '../lib/calculations.ts';
 import { computeNetBalanceMinor, formatMinor, summarizeTransactionsByCurrency } from '../lib/money.ts';
+import {
+  buildTimeAllocation,
+  computeSleepSummary,
+  computeStudySummary,
+  detectMissingOrInconsistentLogs,
+  formatDurationShort,
+} from '../lib/activityEngine.ts';
 import { useOS } from '../lib/store.tsx';
-import type { CurrencyCode, Priority } from '../types/os.ts';
+import type { ActivityType, CurrencyCode, Priority } from '../types/os.ts';
 import {
   dangerBtnClass,
   inputClass,
@@ -56,7 +63,7 @@ interface ChatMessage {
 }
 
 export function IntelligencePanel({ onClose }: { onClose: () => void }) {
-  const { data, user, getAccessToken, capabilities, upsertItem, deleteItem, logAIExecution } = useOS();
+  const { data, user, getAccessToken, capabilities, upsertItem, deleteItem, logAIExecution, startActivitySession } = useOS();
   const [provider, setProvider] = useState<AIProvider>('gemini');
   const [agent, setAgent] = useState<AgentRole>('orchestrator');
   const [prompt, setPrompt] = useState('');
@@ -102,6 +109,32 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         status: p.status,
         progressPercent: p.progressPercent,
       })),
+      activitySummary: (() => {
+        const tz = data.activityPreferences.timezone;
+        const sleep = computeSleepSummary(data.activities, data.wellnessCheckins, data.activityPreferences);
+        const study = computeStudySummary(data.activities, data.courses, tz);
+        return {
+          timezone: tz,
+          totalRecords: data.activities.length,
+          weekAllocation: buildTimeAllocation(data.activities, 7),
+          sleep: {
+            totalSessions: sleep.totalSessions,
+            avgDurationMinutes: sleep.avgDurationMinutes,
+            lastNightMinutes: sleep.lastNightMinutes,
+            weeklyDebtMinutes: sleep.weeklyDebtMinutes,
+            incompleteCount: sleep.incompleteCount,
+            correlations: sleep.correlations,
+          },
+          study: {
+            todayMinutes: Math.round(study.todayActiveSeconds / 60),
+            weekMinutes: study.actualMinutesWeek,
+            plannedMinutesWeek: study.plannedMinutesWeek,
+            weekInterruptions: study.weekInterruptions,
+            byCourse: study.byCourse.slice(0, 5),
+          },
+          dataQualityFlags: detectMissingOrInconsistentLogs(data.activities, tz).slice(0, 6),
+        };
+      })(),
     };
   };
 
@@ -115,13 +148,19 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
     const net = computeNetBalanceMinor(data.accounts, data.transactions, currency);
     const habitRate = deriveHabitCompletionRate(data.habits, data.habitEntries, 7);
 
+    const sleep = computeSleepSummary(data.activities, data.wellnessCheckins, data.activityPreferences);
+    const study = computeStudySummary(data.activities, data.courses, data.activityPreferences.timezone);
+    const flags = detectMissingOrInconsistentLogs(data.activities, data.activityPreferences.timezone);
+
     const lines = [
       `Daily Workspace Briefing (${today})`,
       `• Tasks: ${openTasks.length} open, ${overdue.length} overdue, ${high.length} high/critical priority.`,
       `• Habits: ${data.habits.length > 0 ? `${habitRate}% completion over last 7 days.` : 'No habits logged yet.'}`,
-      `• Academics: ${academic.activeCourses} active course(s), GPA ${academic.gpa4 !== null ? academic.gpa4.toFixed(2) : 'ungraded'}.`,
+      `• Academics: ${academic.activeCourses} active course(s), GPA ${academic.gpa4 !== null ? academic.gpa4.toFixed(2) : 'ungraded'}, ${formatDurationShort(study.weekActiveSeconds)} studied this week.`,
+      `• Sleep: ${sleep.lastNightMinutes !== null ? `last logged ${formatDurationShort(sleep.lastNightMinutes * 60)}` : 'no sessions logged yet'}${sleep.avgDurationMinutes !== null ? ` (avg ${formatDurationShort(sleep.avgDurationMinutes * 60)})` : ''}.`,
       `• Finance: Net balance ${formatMinor(net, currency)} across ${data.accounts.length} account(s) and ${data.transactions.length} ledger entries.`,
       `• Projects: ${data.projects.filter((p) => p.status === 'active').length} active project(s).`,
+      ...(flags.length > 0 ? [`• Activity log checks: ${flags.slice(0, 2).join(' ')}`] : []),
     ];
 
     setMessages((prev) => [
@@ -406,6 +445,22 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
       if (col && recordId) {
         deleteItem(col, recordId, `Server-executed James deletion (${entityType})`);
       }
+    } else if (approvedToolName === 'propose_activity_record') {
+      startActivitySession({
+        activityType: (args.activityType as ActivityType) || 'custom',
+        title: String(args.title ?? 'Activity'),
+        startedAt: typeof args.startedAt === 'string' ? args.startedAt : new Date().toISOString(),
+        endedAt: typeof args.endedAt === 'string' ? args.endedAt : new Date().toISOString(),
+        status: 'completed',
+        captureMethod: 'ai_proposed',
+        sourceClass: 'ai_proposed',
+        qualityRating:
+          args.qualityRating !== undefined && args.qualityRating !== null
+            ? Math.max(1, Math.min(5, Math.round(Number(args.qualityRating))))
+            : null,
+        notes: typeof args.notes === 'string' ? args.notes : 'Server-executed via James confirmation gate',
+        allowDuplicate: true,
+      });
     }
 
     setMessages((prev) =>

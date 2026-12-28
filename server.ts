@@ -268,8 +268,25 @@ async function startServer() {
   if (!isProd) {
     const { createServer } = await import('vite');
     const vite = await createServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // Vite 8's /@vite/client still invokes transport.connect() unconditionally even when hmr/ws are false.
+    // Skip only that call so the preview never logs WebSocket errors while keeping all client exports intact.
+    app.get('/@vite/client', async (req, res, next) => {
+      try {
+        const result = await vite.transformRequest(req.originalUrl);
+        const needle = 'transport.connect(createHMRHandler(handleMessage));';
+        if (!result?.code || !result.code.includes(needle)) {
+          next();
+          return;
+        }
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(result.code.replace(needle, '/* HMR WebSocket disabled in server.ts */'));
+      } catch {
+        next();
+      }
     });
     app.use(vite.middlewares);
   } else if (fs.existsSync(distDir)) {

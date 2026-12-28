@@ -23,10 +23,11 @@ export const AGENT_REGISTRY: AgentDefinition[] = [
       'create_reminder_rule',
       'delete_record',
       'propose_memory',
+      'propose_activity_record',
       'list_calendar_events',
       'create_calendar_event',
     ],
-    keywords: ['briefing', 'overview', 'today', 'plan', 'help', 'summary', 'james'],
+    keywords: ['briefing', 'overview', 'today', 'plan', 'help', 'summary', 'james', 'activity', 'timer'],
   },
   {
     id: 'planner',
@@ -34,16 +35,16 @@ export const AGENT_REGISTRY: AgentDefinition[] = [
     domain: 'Scheduling, priorities, deadlines & calendar alignment',
     systemPrompt:
       'You are the Daily Planner specialist reporting to James. Align open tasks, deadlines, and connected calendar events into realistic time blocks without inventing commitments.',
-    allowedTools: ['create_task', 'create_reminder_rule', 'list_calendar_events', 'create_calendar_event'],
-    keywords: ['schedule', 'calendar', 'meeting', 'tomorrow', 'deadline', 'priority', 'time block', 'event'],
+    allowedTools: ['create_task', 'create_reminder_rule', 'propose_activity_record', 'list_calendar_events', 'create_calendar_event'],
+    keywords: ['schedule', 'calendar', 'meeting', 'tomorrow', 'deadline', 'priority', 'time block', 'event', 'pomodoro', 'focus'],
   },
   {
     id: 'academics',
     name: 'Academics Specialist',
     domain: 'Courses, assessments, GPA & study execution',
     systemPrompt:
-      'You are the Academics specialist reporting to James. Analyze courses, credits, weighted assessments, GPA trends, and upcoming deadlines using ONLY supplied records.',
-    allowedTools: ['create_task', 'create_reminder_rule', 'propose_memory'],
+      'You are the Academics specialist reporting to James. Analyze courses, credits, weighted assessments, GPA trends, planned vs actual study sessions, and upcoming deadlines using ONLY supplied records.',
+    allowedTools: ['create_task', 'create_reminder_rule', 'propose_memory', 'propose_activity_record'],
     keywords: ['course', 'gpa', 'exam', 'assignment', 'assessment', 'study', 'grade', 'university'],
   },
   {
@@ -60,9 +61,9 @@ export const AGENT_REGISTRY: AgentDefinition[] = [
     name: 'Goals & Habits Specialist',
     domain: 'Long-term ambitions, streaks & behavioural patterns',
     systemPrompt:
-      'You are the Goals & Habits specialist reporting to James. Review progress, streaks, and approved patterns strictly from stored records. Propose new insights as proposed memories for user approval.',
-    allowedTools: ['create_goal', 'create_task', 'propose_memory'],
-    keywords: ['goal', 'habit', 'streak', 'routine', 'milestone', 'discipline', 'target'],
+      'You are the Goals & Habits specialist reporting to James. Review progress, streaks, sleep/activity observations, and approved patterns strictly from stored records. Never imply causation from correlation or treat sleep logs as medical facts. Propose new insights as proposed memories for user approval.',
+    allowedTools: ['create_goal', 'create_task', 'propose_memory', 'propose_activity_record'],
+    keywords: ['goal', 'habit', 'streak', 'routine', 'milestone', 'discipline', 'target', 'sleep', 'workout', 'exercise', 'reading'],
   },
   {
     id: 'projects',

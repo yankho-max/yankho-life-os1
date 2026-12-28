@@ -258,6 +258,138 @@ export interface OSNotification {
   module: ModuleSlug;
 }
 
+export type ActivityType =
+  | 'sleep'
+  | 'study'
+  | 'focus'
+  | 'break'
+  | 'exercise'
+  | 'reading'
+  | 'personal'
+  | 'custom';
+
+export type ActivityStatus =
+  | 'incomplete'
+  | 'active'
+  | 'paused'
+  | 'completed'
+  | 'discarded'
+  | 'corrected';
+
+export type ActivityCaptureMethod =
+  | 'timer'
+  | 'countdown'
+  | 'pomodoro'
+  | 'manual'
+  | 'quick_capture'
+  | 'imported'
+  | 'ai_proposed';
+
+export type ActivitySourceClass =
+  | 'raw_user'
+  | 'timer_derived'
+  | 'imported_external'
+  | 'ai_proposed'
+  | 'user_corrected';
+
+export type ActivityTimerMode =
+  | 'stopwatch'
+  | 'countdown'
+  | 'focus'
+  | 'pomodoro'
+  | 'sleep'
+  | 'custom';
+
+export interface ActivityPauseSegment {
+  pausedAt: string; // UTC ISO
+  resumedAt: string | null; // UTC ISO, null while currently paused
+}
+
+export interface ActivityInterruption {
+  id: string;
+  occurredAt: string; // UTC ISO
+  durationSeconds?: number;
+  note: string;
+}
+
+export interface ActivityMetadata {
+  timerMode?: ActivityTimerMode;
+  targetDurationSeconds?: number | null;
+  plannedMinutes?: number | null;
+  pauseSegments?: ActivityPauseSegment[];
+  interruptions?: ActivityInterruption[];
+  pomodoroPhase?: 'work' | 'break' | 'long_break';
+  pomodoroCycle?: number;
+  pomodoroWorkMinutes?: number;
+  pomodoroBreakMinutes?: number;
+  pomodoroLongBreakMinutes?: number;
+  // Sleep-specific fields (user-entered observations)
+  restednessRating?: number | null; // 1-5
+  bedtimeNote?: string;
+  // Study-specific fields
+  courseId?: string | null;
+  courseCode?: string | null;
+  topic?: string;
+  learningObjective?: string;
+  studyMethod?: string;
+  studyMaterial?: string;
+  assessmentId?: string | null;
+  breakSeconds?: number;
+  // Provenance & uncertainty
+  provenance?: string;
+  confidence?: 'high' | 'medium' | 'low';
+  uncertaintyNotes?: string[];
+  rawInput?: string;
+  customLabel?: string;
+  alertTriggeredAt?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ActivityRecord extends BaseEntity {
+  userId: string | null;
+  activityType: ActivityType;
+  title: string;
+  contextModule: ModuleSlug | null;
+  contextRefId: string | null;
+  startedAt: string; // UTC ISO
+  endedAt: string | null; // UTC ISO
+  durationSeconds: number;
+  status: ActivityStatus;
+  captureMethod: ActivityCaptureMethod;
+  sourceClass: ActivitySourceClass;
+  qualityRating: number | null; // 1-5
+  notes: string;
+  originalStartedAt: string; // Preserved UTC ISO across edits
+  originalEndedAt: string | null; // Preserved UTC ISO across edits
+  metadata: ActivityMetadata;
+  version: number;
+}
+
+export interface ActivityRevision {
+  id: string;
+  workspaceId: string;
+  activityId: string;
+  editedBy: string | null;
+  reason: string;
+  previousSnapshot: Record<string, unknown>;
+  nextSnapshot: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ActivityPreferences {
+  timezone: string;
+  sleepTargetMinutes: number;
+  studyDailyTargetMinutes: number;
+  pomodoroWorkMinutes: number;
+  pomodoroBreakMinutes: number;
+  pomodoroLongBreakMinutes: number;
+  preventDuplicateActive: boolean;
+  alertsEnabled: boolean;
+  soundEnabled: boolean;
+  updatedAt: string;
+}
+
 export interface WorkspaceData {
   settings: WorkspaceSettings;
   tasks: Task[];
@@ -277,6 +409,9 @@ export interface WorkspaceData {
   knowledgeNotes: KnowledgeNote[];
   experiences: ExperienceItem[];
   automationRules: AutomationRule[];
+  activities: ActivityRecord[];
+  activityRevisions: ActivityRevision[];
+  activityPreferences: ActivityPreferences;
   aiLogs: AIExecutionLog[];
   auditEvents: AuditEvent[];
   syncQueue: SyncQueueItem[];

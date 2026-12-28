@@ -16,7 +16,23 @@ import {
   type SyncCollectionKey,
 } from './supabaseSync.ts';
 import { createQueueItem, enqueueDeduplicated } from './sync.ts';
+import {
+  addInterruptionToRecord,
+  completeActivityRecord,
+  correctActivityRecord,
+  createActivityRecord,
+  hasActiveDuplicate,
+  pauseActivityRecord,
+  resetCountdownRecord,
+  resumeActivityRecord,
+  type StartActivityOptions,
+} from './activityEngine.ts';
 import type {
+  ActivityMetadata,
+  ActivityPreferences,
+  ActivityRecord,
+  ActivityStatus,
+  ActivityType,
   AIExecutionLog,
   Assessment,
   AuditEvent,
@@ -91,6 +107,40 @@ interface OSContextValue {
   signUpWithSupabase: (email: string, password: string) => Promise<{ error: string | null }>;
   signOut: () => Promise<void>;
   refreshCapabilities: () => Promise<void>;
+  // Universal Activity Capture & Timer API
+  startActivitySession: (
+    opts: Omit<StartActivityOptions, 'workspaceId' | 'userId'> & { allowDuplicate?: boolean }
+  ) => { ok: boolean; record?: ActivityRecord; error?: string };
+  pauseActivitySession: (id: string) => void;
+  resumeActivitySession: (id: string) => void;
+  completeActivitySession: (
+    id: string,
+    extra?: {
+      endedAt?: string;
+      qualityRating?: number | null;
+      notes?: string;
+      metadataPatch?: Partial<ActivityMetadata>;
+    }
+  ) => void;
+  discardActivitySession: (id: string) => void;
+  resetActivityCountdown: (id: string) => void;
+  recordActivityInterruption: (id: string, note: string, durationSeconds?: number) => void;
+  correctActivitySession: (
+    id: string,
+    patch: {
+      title?: string;
+      activityType?: ActivityType;
+      startedAt?: string;
+      endedAt?: string | null;
+      qualityRating?: number | null;
+      notes?: string;
+      status?: ActivityStatus;
+      metadataPatch?: Partial<ActivityMetadata>;
+    },
+    reason: string
+  ) => void;
+  updateActivityPreferences: (patch: Partial<ActivityPreferences>) => void;
+  markActivityAlertTriggered: (id: string, triggeredAtIso: string) => void;
 }
 
 const OSContext = createContext<OSContextValue | null>(null);
@@ -187,7 +237,19 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       const persisted = await loadWorkspaceFromIDB();
       if (!active) return;
       if (persisted && persisted.settings) {
-        setData({ ...createEmptyWorkspaceData(persisted.settings.ownerDisplayName), ...persisted });
+        const empty = createEmptyWorkspaceData(persisted.settings.ownerDisplayName);
+        setData({
+          ...empty,
+          ...persisted,
+          activities: Array.isArray(persisted.activities) ? persisted.activities : [],
+          activityRevisions: Array.isArray(persisted.activityRevisions)
+            ? persisted.activityRevisions
+            : [],
+          activityPreferences: {
+            ...empty.activityPreferences,
+            ...(persisted.activityPreferences ?? {}),
+          },
+        });
       }
       setIsLoaded(true);
     })();
@@ -527,6 +589,252 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
     [upsertItem]
   );
 
+  // ── Universal Activity Capture & Timer Helpers ────────────────────────────
+  const persistActivityRecord = useCallback(
+    (record: ActivityRecord, actionLabel: 'create' | 'update', summary: string) => {
+      const now = record.updatedAt || new Date().toISOString();
+      setData((current) => {
+        const idx = current.activities.findIndex((a) => a.id === record.id);
+        const nextActivities =
+          idx >= 0
+            ? current.activities.map((a) => (a.id === record.id ? record : a))
+            : [record, ...current.activities];
+        const queueItem = createQueueItem({
+          table: 'activities',
+          entityId: record.id,
+          operation: 'upsert',
+          payload: record,
+          localUpdatedAt: now,
+        });
+        return {
+          ...current,
+          activities: nextActivities,
+          syncQueue: enqueueDeduplicated(current.syncQueue, queueItem),
+          auditEvents: appendAudit(
+            current.auditEvents,
+            actionLabel,
+            'activities',
+            record.id,
+            summary,
+            current.settings
+          ),
+        };
+      });
+    },
+    [appendAudit]
+  );
+
+  const startActivitySession = useCallback(
+    (opts: Omit<StartActivityOptions, 'workspaceId' | 'userId'> & { allowDuplicate?: boolean }) => {
+      const current = dataRef.current;
+      const isLive = !opts.endedAt && (opts.status === undefined || opts.status === 'active');
+      if (isLive && !opts.allowDuplicate) {
+        const existing = hasActiveDuplicate(
+          current.activities,
+          current.activityPreferences.preventDuplicateActive
+        );
+        if (existing) {
+          return {
+            ok: false,
+            error: `Active timer already running: "${existing.title}". Pause or complete it first.`,
+          };
+        }
+      }
+      const record = createActivityRecord({
+        ...opts,
+        workspaceId: current.settings.workspaceId || DEFAULT_WORKSPACE_ID,
+        userId: userRef.current?.id ?? null,
+      });
+      persistActivityRecord(
+        record,
+        'create',
+        `${isLive ? 'Started' : 'Logged'} ${record.activityType}: ${record.title}`
+      );
+      return { ok: true, record };
+    },
+    [persistActivityRecord]
+  );
+
+  const pauseActivitySession = useCallback(
+    (id: string) => {
+      const existing = dataRef.current.activities.find((a) => a.id === id);
+      if (!existing || existing.status !== 'active') return;
+      const updated = pauseActivityRecord(existing);
+      persistActivityRecord(updated, 'update', `Paused ${updated.activityType}: ${updated.title}`);
+    },
+    [persistActivityRecord]
+  );
+
+  const resumeActivitySession = useCallback(
+    (id: string) => {
+      const existing = dataRef.current.activities.find((a) => a.id === id);
+      if (!existing || existing.status !== 'paused') return;
+      const updated = resumeActivityRecord(existing);
+      persistActivityRecord(updated, 'update', `Resumed ${updated.activityType}: ${updated.title}`);
+    },
+    [persistActivityRecord]
+  );
+
+  const completeActivitySession = useCallback(
+    (
+      id: string,
+      extra?: {
+        endedAt?: string;
+        qualityRating?: number | null;
+        notes?: string;
+        metadataPatch?: Partial<ActivityMetadata>;
+      }
+    ) => {
+      const existing = dataRef.current.activities.find((a) => a.id === id);
+      if (!existing) return;
+      const updated = completeActivityRecord(existing, extra);
+      persistActivityRecord(
+        updated,
+        'update',
+        `Completed ${updated.activityType}: ${updated.title}`
+      );
+    },
+    [persistActivityRecord]
+  );
+
+  const discardActivitySession = useCallback(
+    (id: string) => {
+      const existing = dataRef.current.activities.find((a) => a.id === id);
+      if (!existing) return;
+      const now = new Date().toISOString();
+      const updated: ActivityRecord = {
+        ...existing,
+        endedAt: existing.endedAt ?? now,
+        status: 'discarded',
+        updatedAt: now,
+      };
+      persistActivityRecord(
+        updated,
+        'update',
+        `Discarded ${updated.activityType}: ${updated.title}`
+      );
+    },
+    [persistActivityRecord]
+  );
+
+  const resetActivityCountdown = useCallback(
+    (id: string) => {
+      const existing = dataRef.current.activities.find((a) => a.id === id);
+      if (!existing) return;
+      const updated = resetCountdownRecord(existing);
+      persistActivityRecord(
+        updated,
+        'update',
+        `Reset countdown: ${updated.title}`
+      );
+    },
+    [persistActivityRecord]
+  );
+
+  const recordActivityInterruption = useCallback(
+    (id: string, note: string, durationSeconds = 0) => {
+      const existing = dataRef.current.activities.find((a) => a.id === id);
+      if (!existing) return;
+      const updated = addInterruptionToRecord(existing, note, durationSeconds);
+      persistActivityRecord(
+        updated,
+        'update',
+        `Logged interruption on ${updated.title}: ${note || 'Interruption'}`
+      );
+    },
+    [persistActivityRecord]
+  );
+
+  const correctActivitySession = useCallback(
+    (
+      id: string,
+      patch: {
+        title?: string;
+        activityType?: ActivityType;
+        startedAt?: string;
+        endedAt?: string | null;
+        qualityRating?: number | null;
+        notes?: string;
+        status?: ActivityStatus;
+        metadataPatch?: Partial<ActivityMetadata>;
+      },
+      reason: string
+    ) => {
+      const existing = dataRef.current.activities.find((a) => a.id === id);
+      if (!existing) return;
+      const now = new Date().toISOString();
+      const { updated, revision } = correctActivityRecord(
+        existing,
+        patch,
+        reason,
+        userRef.current?.id ?? null,
+        now
+      );
+      setData((current) => {
+        const nextActivities = current.activities.map((a) => (a.id === id ? updated : a));
+        const nextRevisions = [revision, ...current.activityRevisions];
+        const actQueue = createQueueItem({
+          table: 'activities',
+          entityId: updated.id,
+          operation: 'upsert',
+          payload: updated,
+          localUpdatedAt: now,
+        });
+        const revQueue = createQueueItem({
+          table: 'activityRevisions',
+          entityId: revision.id,
+          operation: 'upsert',
+          payload: revision,
+          localUpdatedAt: now,
+        });
+        return {
+          ...current,
+          activities: nextActivities,
+          activityRevisions: nextRevisions,
+          syncQueue: enqueueDeduplicated(enqueueDeduplicated(current.syncQueue, actQueue), revQueue),
+          auditEvents: appendAudit(
+            current.auditEvents,
+            'update',
+            'activities',
+            updated.id,
+            `Corrected ${updated.activityType} (v${updated.version}): ${reason || 'Manual correction'}`,
+            current.settings
+          ),
+        };
+      });
+    },
+    [appendAudit]
+  );
+
+  const updateActivityPreferences = useCallback(
+    (patch: Partial<ActivityPreferences>) => {
+      const now = new Date().toISOString();
+      setData((current) => ({
+        ...current,
+        activityPreferences: {
+          ...current.activityPreferences,
+          ...patch,
+          updatedAt: now,
+        },
+      }));
+    },
+    []
+  );
+
+  const markActivityAlertTriggered = useCallback((id: string, triggeredAtIso: string) => {
+    setData((current) => ({
+      ...current,
+      activities: current.activities.map((a) =>
+        a.id === id
+          ? {
+              ...a,
+              metadata: { ...a.metadata, alertTriggeredAt: triggeredAtIso },
+            }
+          : a
+      ),
+    }));
+  }, []);
+
   const loadSampleData = useCallback(() => {
     setData((current) => {
       const sample = buildSampleWorkspace(current.settings.ownerDisplayName);
@@ -805,6 +1113,16 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       signUpWithSupabase,
       signOut,
       refreshCapabilities,
+      startActivitySession,
+      pauseActivitySession,
+      resumeActivitySession,
+      completeActivitySession,
+      discardActivitySession,
+      resetActivityCountdown,
+      recordActivityInterruption,
+      correctActivitySession,
+      updateActivityPreferences,
+      markActivityAlertTriggered,
     }),
     [
       data,
@@ -832,6 +1150,16 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       signUpWithSupabase,
       signOut,
       refreshCapabilities,
+      startActivitySession,
+      pauseActivitySession,
+      resumeActivitySession,
+      completeActivitySession,
+      discardActivitySession,
+      resetActivityCountdown,
+      recordActivityInterruption,
+      correctActivitySession,
+      updateActivityPreferences,
+      markActivityAlertTriggered,
     ]
   );
 

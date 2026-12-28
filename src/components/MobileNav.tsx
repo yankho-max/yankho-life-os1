@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { MoreHorizontal, X } from 'lucide-react';
+import { MoreHorizontal, Timer, X } from 'lucide-react';
 import { MODULE_REGISTRY } from '../lib/modules.ts';
 import type { ModuleSlug } from '../types/os.ts';
 import { MODULE_ICONS } from './Sidebar.tsx';
@@ -10,10 +10,12 @@ export function MobileNav({
   activeModule,
   enabledModules,
   onSelect,
+  onOpenCapture,
 }: {
   activeModule: ModuleSlug;
   enabledModules: ModuleSlug[];
   onSelect: (slug: ModuleSlug) => void;
+  onOpenCapture?: () => void;
 }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
 
@@ -80,6 +82,21 @@ export function MobileNav({
                 <X className="w-5 h-5" />
               </button>
             </div>
+            {onOpenCapture && (
+              <div className="px-4 pt-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    onOpenCapture();
+                  }}
+                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white py-3 text-sm font-medium cursor-pointer"
+                >
+                  <Timer className="w-4 h-4" />
+                  <span>Quick Capture / Timer</span>
+                </button>
+              </div>
+            )}
             <div className="p-4 grid grid-cols-2 gap-2">
               {MODULE_REGISTRY.filter(
                 (m) =>

@@ -13,6 +13,7 @@ import {
   Settings,
   Sparkles,
   Target,
+  Timer,
   Users,
   Wallet,
 } from 'lucide-react';
@@ -43,11 +44,13 @@ export function Sidebar({
   enabledModules,
   onSelect,
   onOpenAI,
+  onOpenCapture,
 }: {
   activeModule: ModuleSlug;
   enabledModules: ModuleSlug[];
   onSelect: (slug: ModuleSlug) => void;
   onOpenAI: () => void;
+  onOpenCapture: () => void;
 }) {
   const groups: Array<'Core' | 'Life' | 'System'> = ['Core', 'Life', 'System'];
 
@@ -112,6 +115,14 @@ export function Sidebar({
       </nav>
 
       <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+        <button
+          type="button"
+          onClick={onOpenCapture}
+          className="w-full flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer min-h-[40px]"
+        >
+          <Timer className="w-3.5 h-3.5 shrink-0" />
+          <span>Quick Capture</span>
+        </button>
         <button
           type="button"
           onClick={onOpenAI}

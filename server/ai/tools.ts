@@ -106,6 +106,27 @@ export const YANKHO_TOOLS: AIToolDefinition[] = [
     },
   },
   {
+    name: 'propose_activity_record',
+    description: 'Propose logging a completed activity record (sleep, study, focus, break, exercise, reading, personal, custom). Requires user confirmation and never overwrites historical records silently.',
+    sensitivity: 'write',
+    parameters: {
+      type: 'object',
+      properties: {
+        activityType: {
+          type: 'string',
+          description: 'Activity category',
+          enum: ['sleep', 'study', 'focus', 'break', 'exercise', 'reading', 'personal', 'custom'],
+        },
+        title: { type: 'string', description: 'Short descriptive activity title' },
+        startedAt: { type: 'string', description: 'ISO 8601 UTC start timestamp' },
+        endedAt: { type: 'string', description: 'ISO 8601 UTC end timestamp' },
+        qualityRating: { type: 'integer', description: 'Optional self-reported rating 1-5' },
+        notes: { type: 'string', description: 'Optional notes or uncertainty context' },
+      },
+      required: ['activityType', 'title', 'startedAt', 'endedAt'],
+    },
+  },
+  {
     name: 'delete_record',
     description: 'Propose permanently deleting a record. Always requires explicit owner/admin confirmation.',
     sensitivity: 'sensitive',

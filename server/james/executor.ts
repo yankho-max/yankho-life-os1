@@ -332,6 +332,63 @@ export async function executeApprovedToolCall(params: {
       });
     }
 
+    if (record.toolName === 'propose_activity_record') {
+      const allowedTypes = new Set(['sleep', 'study', 'focus', 'break', 'exercise', 'reading', 'personal', 'custom']);
+      const rawType = String(args.activityType ?? 'custom');
+      const activityType = allowedTypes.has(rawType) ? rawType : 'custom';
+      const startIso = dateToTimestamptz(args.startedAt);
+      const endIso = dateToTimestamptz(args.endedAt);
+      if (!startIso || !endIso || Date.parse(endIso) < Date.parse(startIso)) {
+        return finalize({
+          executed: false,
+          executionStatus: 'failed',
+          result: null,
+          error: 'Valid startedAt and endedAt ISO timestamps (end >= start) are required.',
+          executedAt,
+        });
+      }
+      const durationSeconds = Math.max(0, Math.min(604800, Math.round((Date.parse(endIso) - Date.parse(startIso)) / 1000)));
+      const id = crypto.randomUUID();
+      const quality =
+        args.qualityRating !== undefined && args.qualityRating !== null
+          ? Math.max(1, Math.min(5, Math.round(Number(args.qualityRating))))
+          : null;
+      const { data, error } = await db
+        .schema('activity')
+        .from('records')
+        .insert({
+          id,
+          workspace_id: record.workspaceId,
+          user_id: record.userId,
+          activity_type: activityType,
+          title: String(args.title ?? activityType).slice(0, 240),
+          started_at: startIso,
+          ended_at: endIso,
+          duration_seconds: durationSeconds,
+          status: 'completed',
+          capture_method: 'ai_proposed',
+          source_class: 'ai_proposed',
+          quality_rating: quality,
+          notes: String(args.notes ?? '').slice(0, 2000),
+          original_started_at: startIso,
+          original_ended_at: endIso,
+          metadata: { confirmationId: record.confirmationId, provenance: 'james_confirmed_proposal' },
+          version: 1,
+        })
+        .select('id, activity_type, title, duration_seconds')
+        .limit(1);
+      if (error) {
+        return finalize({ executed: false, executionStatus: 'failed', result: null, error: error.message, executedAt });
+      }
+      return finalize({
+        executed: true,
+        executionStatus: 'succeeded',
+        result: { table: 'activity.records', record: Array.isArray(data) ? data[0] : { id } },
+        error: null,
+        executedAt,
+      });
+    }
+
     if (record.toolName === 'delete_record') {
       const entityType = String(args.entityType ?? '');
       const recordId = String(args.recordId ?? '');
