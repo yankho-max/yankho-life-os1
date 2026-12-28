@@ -1,0 +1,140 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#101827" />
+  <meta name="description" content="Yankho Life OS - Your personal command centre." />
+  <title>Yankho Life OS</title>
+
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: Arial, sans-serif;
+      background: #101827;
+      color: #f8fafc;
+      min-height: 100vh;
+      padding: 24px;
+    }
+
+    header {
+      max-width: 1000px;
+      margin: 30px auto;
+    }
+
+    header h1 {
+      font-size: 30px;
+      margin-bottom: 8px;
+    }
+
+    header p {
+      color: #94a3b8;
+    }
+
+    main {
+      max-width: 1000px;
+      margin: auto;
+    }
+
+    .welcome {
+      background: #1e293b;
+      padding: 28px;
+      border-radius: 16px;
+      margin-bottom: 24px;
+    }
+
+    .welcome h2 {
+      margin-bottom: 10px;
+    }
+
+    .modules {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 16px;
+    }
+
+    .module {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 22px;
+    }
+
+    .module h3 {
+      margin-bottom: 8px;
+    }
+
+    .module p {
+      color: #94a3b8;
+      font-size: 14px;
+    }
+
+    footer {
+      max-width: 1000px;
+      margin: 40px auto 0;
+      color: #64748b;
+      font-size: 13px;
+    }
+  </style>
+</head>
+
+<body>
+  <header>
+    <h1>Yankho Life OS</h1>
+    <p>Your personal operating system.</p>
+  </header>
+
+  <main>
+    <section class="welcome">
+      <h2>Welcome to your Command Centre</h2>
+      <p>One place to organise your life, track progress and build your future.</p>
+    </section>
+
+    <section class="modules" id="modules"></section>
+  </main>
+
+  <footer>
+    Yankho Life OS · Initial project foundation
+  </footer>
+
+  <script>
+    const modules = [
+      ["Command Centre", "Your daily overview and priorities."],
+      ["Goals", "Define and track your ambitions."],
+      ["Habits", "Build consistency and discipline."],
+      ["Academics", "Manage courses and academic progress."],
+      ["Finance", "Track income, expenses and savings."],
+      ["Projects", "Manage your projects and businesses."],
+      ["Wellness", "Monitor personal wellbeing."],
+      ["Career", "Develop your professional future."],
+      ["Relationships", "Manage important connections."],
+      ["Knowledge", "Organise learning and information."],
+      ["Experiences", "Record meaningful experiences."],
+      ["Analytics", "Understand your progress."],
+      ["Administration", "Manage your Life OS."]
+    ];
+
+    const container = document.getElementById("modules");
+
+    modules.forEach(([name, description]) => {
+      const card = document.createElement("article");
+      card.className = "module";
+
+      const heading = document.createElement("h3");
+      heading.textContent = name;
+
+      const paragraph = document.createElement("p");
+      paragraph.textContent = description;
+
+      card.append(heading, paragraph);
+      container.appendChild(card);
+    });
+  </script>
+</body>
+</html>
