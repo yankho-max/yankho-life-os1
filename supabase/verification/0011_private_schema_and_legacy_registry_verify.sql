@@ -1,7 +1,20 @@
 -- Yankho Life OS — Migration 0011 Pre-Flight & Post-Application Verification Queries
--- Run PRE-FLIGHT checks before applying 0011, and POST-APPLICATION checks immediately after applying 0011.
+-- Run PRE-FLIGHT checks BEFORE applying 0011 (record nspacl, proacl, relacl, relrowsecurity for exact rollback verification),
+-- and run POST-APPLICATION (or POST-ROLLBACK) checks immediately afterward.
 
--- 1. Inspect existing private schema ownership, SECURITY DEFINER, search_path, and current ACLs
+-- 1. Inspect `private` schema owner and raw ACL (`nspacl`) plus role USAGE privileges
+select
+  n.nspname as schema_name,
+  pg_get_userbyid(n.nspowner) as owner_role,
+  n.nspacl as current_schema_acl,
+  has_schema_privilege('public', 'private', 'USAGE') as public_private_usage,
+  has_schema_privilege('anon', 'private', 'USAGE') as anon_private_usage,
+  has_schema_privilege('authenticated', 'private', 'USAGE') as authenticated_private_usage,
+  has_schema_privilege('service_role', 'private', 'USAGE') as service_role_private_usage
+from pg_namespace n
+where n.nspname = 'private';
+
+-- 2. Inspect existing `private` schema function ownership, SECURITY DEFINER, search_path, and raw ACL (`proacl`)
 select
   n.nspname as schema_name,
   p.proname as function_name,
@@ -16,7 +29,7 @@ where n.nspname = 'private'
   and p.proname in ('handle_new_user', 'is_workspace_member', 'is_workspace_admin')
 order by p.proname;
 
--- 2. Verify auth.users signup trigger dependency on private.handle_new_user()
+-- 3. Verify auth.users signup trigger dependency on private.handle_new_user()
 select
   t.tgname as trigger_name,
   t.tgrelid::regclass as target_table,
@@ -29,7 +42,7 @@ where not t.tgisinternal
   and n.nspname = 'private'
   and p.proname = 'handle_new_user';
 
--- 3. Verify all RLS policies referencing private.is_workspace_member / private.is_workspace_admin
+-- 4. Verify all RLS policies referencing private.is_workspace_member / private.is_workspace_admin
 select
   schemaname,
   tablename,
@@ -43,21 +56,38 @@ where coalesce(qual, '') ilike '%private.%'
    or coalesce(with_check, '') ilike '%private.%'
 order by schemaname, tablename, policyname;
 
--- 4. Post-application role privilege assertions (expected: anon=false, authenticated=true on workspace helpers, authenticated=false on handle_new_user)
+-- 5. Role privilege assertions (post-0011 expected: public/anon=false, authenticated=true on workspace helpers, authenticated=false on handle_new_user)
 select
-  has_schema_privilege('anon', 'private', 'USAGE') as anon_private_usage,
-  has_schema_privilege('authenticated', 'private', 'USAGE') as authenticated_private_usage,
+  has_function_privilege('public', 'private.is_workspace_member(uuid)', 'EXECUTE') as public_exec_member,
   has_function_privilege('anon', 'private.is_workspace_member(uuid)', 'EXECUTE') as anon_exec_member,
   has_function_privilege('authenticated', 'private.is_workspace_member(uuid)', 'EXECUTE') as auth_exec_member,
+  has_function_privilege('service_role', 'private.is_workspace_member(uuid)', 'EXECUTE') as service_exec_member,
+  has_function_privilege('public', 'private.is_workspace_admin(uuid)', 'EXECUTE') as public_exec_admin,
   has_function_privilege('anon', 'private.is_workspace_admin(uuid)', 'EXECUTE') as anon_exec_admin,
   has_function_privilege('authenticated', 'private.is_workspace_admin(uuid)', 'EXECUTE') as auth_exec_admin,
+  has_function_privilege('service_role', 'private.is_workspace_admin(uuid)', 'EXECUTE') as service_exec_admin,
+  has_function_privilege('public', 'private.handle_new_user()', 'EXECUTE') as public_exec_signup_fn,
   has_function_privilege('anon', 'private.handle_new_user()', 'EXECUTE') as anon_exec_signup_fn,
-  has_function_privilege('authenticated', 'private.handle_new_user()', 'EXECUTE') as auth_exec_signup_fn;
+  has_function_privilege('authenticated', 'private.handle_new_user()', 'EXECUTE') as auth_exec_signup_fn,
+  has_function_privilege('service_role', 'private.handle_new_user()', 'EXECUTE') as service_exec_signup_fn;
 
--- 5. Verify legacy public.module_registry grants & RLS policies (should be SELECT-only for authenticated, zero anon/public access)
+-- 6. Capture legacy public.module_registry raw ACL (`relacl`), RLS state (`relrowsecurity`), grants, and policies
+select
+  n.nspname as schema_name,
+  c.relname as table_name,
+  pg_get_userbyid(c.relowner) as owner_role,
+  c.relrowsecurity as rls_enabled,
+  c.relforcerowsecurity as rls_forced,
+  c.relacl as current_table_acl
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+where n.nspname = 'public'
+  and c.relname = 'module_registry';
+
 select
   grantee,
-  privilege_type
+  privilege_type,
+  is_grantable
 from information_schema.table_privileges
 where table_schema = 'public'
   and table_name = 'module_registry'

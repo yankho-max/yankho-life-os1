@@ -37,7 +37,7 @@ Confirmed live membership table name: `public.workspace_members` (NOT `public.wo
    - Preserves `authenticated` `USAGE` on schema `private` and explicit `authenticated` `EXECUTE` on `private.is_workspace_member(uuid)` and `private.is_workspace_admin(uuid)` so dependent RLS policies continue working unchanged.
    - Pre-flight verifies `private.handle_new_user()` has `p.prosecdef = true` before revoking direct `public`/`anon`/`authenticated` execution while preserving its existing `auth.users` trigger.
    - Enforces least-privilege `SELECT`-only grants for `authenticated` on legacy `public.module_registry` while preserving its authenticated read-only RLS policy.
-   - Rollback SQL: `supabase/rollback/0011_private_schema_and_legacy_registry_hardening.rollback.sql`.
+   - Rollback SQL: `supabase/rollback/0011_private_schema_and_legacy_registry_hardening.rollback.sql` (restores full pre-0011 `ALL PRIVILEGES` on `public.module_registry` and schema/function ACLs; verify against captured pre-flight `nspacl`/`proacl`/`relacl`/`relrowsecurity` before treating rollback as complete).
    - Pre-flight & post-application verification SQL: `supabase/verification/0011_private_schema_and_legacy_registry_verify.sql`.
 
 ## Live Integration Testing

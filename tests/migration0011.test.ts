@@ -45,21 +45,45 @@ describe('Migration 0011 — Private schema privilege hardening & legacy registr
     expect(executableSql).not.toMatch(/drop policy/i);
   });
 
-  it('includes SECURITY DEFINER pre-flight guard plus rollback and verification SQL files', () => {
+  it('restores pre-migration schema/function ACLs and full public.module_registry privileges for anon and authenticated without claiming unverified completeness', () => {
     expect(executableSql).toMatch(/p\.prosecdef\s*=\s*true/i);
     expect(executableSql).toMatch(/raise exception/i);
 
-    const rollbackSql = fs.readFileSync(
+    const rollbackRaw = fs.readFileSync(
       path.resolve(
         process.cwd(),
         'supabase/rollback/0011_private_schema_and_legacy_registry_hardening.rollback.sql'
       ),
       'utf8'
     );
-    expect(rollbackSql).toMatch(/grant usage on schema private to anon,\s*authenticated,\s*service_role;/i);
-    expect(rollbackSql).toMatch(/grant execute on function private\.handle_new_user\(\) to public,\s*anon,\s*authenticated;/i);
-    expect(rollbackSql).not.toMatch(/\bdrop trigger\b/i);
-    expect(rollbackSql).not.toMatch(/\bdrop function\b/i);
+    const rollbackExec = rollbackRaw.replace(/--.*$/gm, '');
+
+    // Must warn that rollback completeness depends on comparing against live pre-flight ACL snapshots
+    expect(rollbackRaw).toMatch(/pg_namespace\.nspacl/i);
+    expect(rollbackRaw).toMatch(/pg_proc\.proacl/i);
+    expect(rollbackRaw).toMatch(/pg_class\.relacl/i);
+    expect(rollbackRaw).toMatch(/relrowsecurity/i);
+
+    // Schema & function ACL restoration (must include PUBLIC, anon, authenticated, service_role)
+    expect(rollbackExec).toMatch(/grant usage on schema private to public,\s*anon,\s*authenticated,\s*service_role;/i);
+    expect(rollbackExec).toMatch(
+      /grant execute on function private\.is_workspace_member\(uuid\) to public,\s*anon,\s*authenticated,\s*service_role;/i
+    );
+    expect(rollbackExec).toMatch(
+      /grant execute on function private\.is_workspace_admin\(uuid\) to public,\s*anon,\s*authenticated,\s*service_role;/i
+    );
+    expect(rollbackExec).toMatch(
+      /grant execute on function private\.handle_new_user\(\) to public,\s*anon,\s*authenticated,\s*service_role;/i
+    );
+
+    // Legacy public.module_registry MUST restore full table privileges (ALL PRIVILEGES, not SELECT-only)
+    expect(rollbackExec).toMatch(
+      /grant all privileges on table public\.module_registry to anon,\s*authenticated,\s*service_role;/i
+    );
+    expect(rollbackExec).not.toMatch(/grant select on table public\.module_registry/i);
+    expect(rollbackExec).toMatch(/drop policy if exists legacy_module_registry_read_authenticated on public\.module_registry;/i);
+    expect(rollbackExec).not.toMatch(/\bdrop trigger\b/i);
+    expect(rollbackExec).not.toMatch(/\bdrop function\b/i);
 
     const verifySql = fs.readFileSync(
       path.resolve(
@@ -68,12 +92,18 @@ describe('Migration 0011 — Private schema privilege hardening & legacy registr
       ),
       'utf8'
     );
+    expect(verifySql).toMatch(/n\.nspacl/i);
+    expect(verifySql).toMatch(/p\.proacl/i);
     expect(verifySql).toMatch(/p\.prosecdef/i);
+    expect(verifySql).toMatch(/c\.relacl/i);
+    expect(verifySql).toMatch(/c\.relrowsecurity/i);
     expect(verifySql).toMatch(/from pg_trigger/i);
     expect(verifySql).toMatch(/from pg_policies/i);
+    expect(verifySql).toMatch(/has_schema_privilege\('public',\s*'private',\s*'USAGE'\)/i);
     expect(verifySql).toMatch(/has_schema_privilege\('authenticated',\s*'private',\s*'USAGE'\)/i);
     expect(verifySql).toMatch(/has_function_privilege\('authenticated',\s*'private\.is_workspace_member\(uuid\)',\s*'EXECUTE'\)/i);
     expect(verifySql).toMatch(/table_name = 'module_registry'/i);
   });
 });
+
 

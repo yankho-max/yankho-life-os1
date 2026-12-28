@@ -35,7 +35,8 @@ TEST_SUPABASE_SERVICE_ROLE_KEY="<service-role-key>" \
 npx vitest run tests/supabaseLive.integration.test.ts
 ```
 
-> If `TEST_SUPABASE_SERVICE_ROLE_KEY` is omitted, the suite still runs all authenticated browser-role, RLS, canonical catalog, activity, and cross-user checks, and skips only the `service_role` store round-trips.
+> If `TEST_SUPABASE_SERVICE_ROLE_KEY` is omitted, only the read-only canonical catalog / `workspace_settings` / vault-denial check runs; all write tests creating append-only `core.idempotency_keys` or `activity.revisions` (and server-side `james.*`/`integrations.*`/`intelligence.*` records) skip safely so zero test data is left behind.
+
 
 ## Verified Matrix Covered by `tests/supabaseLive.integration.test.ts`
 1. **Authenticated Supabase reads & writes**: `public.tasks`, `public.daily_plans`, `public.goals`, `public.habits`, `public.habit_entries` push, pull, update, conflict detection (`409` / stale timestamp), idempotency key deduplication, and deletion.

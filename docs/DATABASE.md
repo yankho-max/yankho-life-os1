@@ -32,7 +32,8 @@ All 10 migrations (`0001`–`0010`) are applied on the live database, and all 44
 - `0011_private_schema_and_legacy_registry_hardening.sql` *(prepared · NOT yet applied to production)*:
   - Hardens the earlier database foundation functions inside the `private` schema (`private.handle_new_user()`, `private.is_workspace_member(uuid)`, `private.is_workspace_admin(uuid)`) by revoking unnecessary `PUBLIC` and `anon` `EXECUTE` privileges while preserving `authenticated` schema `USAGE` and `EXECUTE` on the two workspace helper functions (required by dependent RLS policies) and verifying `private.handle_new_user()` is `SECURITY DEFINER` (`p.prosecdef = true`) before restricting it from direct `PUBLIC`/`anon`/`authenticated` execution without modifying existing `auth.users` triggers.
   - Applies least-privilege read-only grants (`SELECT` only for `authenticated`, `ALL` revoked from `public, anon`) to legacy `public.module_registry` while preserving its authenticated read-only RLS policy.
-  - Paired with rollback SQL (`supabase/rollback/0011_private_schema_and_legacy_registry_hardening.rollback.sql`) and pre-flight/post-apply verification SQL (`supabase/verification/0011_private_schema_and_legacy_registry_verify.sql`).
+  - Paired with rollback SQL (`supabase/rollback/0011_private_schema_and_legacy_registry_hardening.rollback.sql`, restoring `ALL PRIVILEGES` on `public.module_registry` and schema/function ACLs, pending comparison against live pre-flight `nspacl`/`proacl`/`relacl`/`relrowsecurity`) and pre-flight/post-apply verification SQL (`supabase/verification/0011_private_schema_and_legacy_registry_verify.sql`).
+
 
 ## Canonical Module Registry vs Legacy Tables
 - **Canonical 15-module catalogue**: `core.module_catalog` (`0006_module_registry_seed.sql`) and `src/lib/modules.ts` (`MODULE_REGISTRY`, 15 modules), synchronized with `core.workspace_settings.enabled_modules` via `normalizeEnabledModules()`.
