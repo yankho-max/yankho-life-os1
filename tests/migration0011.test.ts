@@ -44,4 +44,36 @@ describe('Migration 0011 — Private schema privilege hardening & legacy registr
     expect(executableSql).toMatch(/alter table public\.module_registry enable row level security;/i);
     expect(executableSql).not.toMatch(/drop policy/i);
   });
+
+  it('includes SECURITY DEFINER pre-flight guard plus rollback and verification SQL files', () => {
+    expect(executableSql).toMatch(/p\.prosecdef\s*=\s*true/i);
+    expect(executableSql).toMatch(/raise exception/i);
+
+    const rollbackSql = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        'supabase/rollback/0011_private_schema_and_legacy_registry_hardening.rollback.sql'
+      ),
+      'utf8'
+    );
+    expect(rollbackSql).toMatch(/grant usage on schema private to anon,\s*authenticated,\s*service_role;/i);
+    expect(rollbackSql).toMatch(/grant execute on function private\.handle_new_user\(\) to public,\s*anon,\s*authenticated;/i);
+    expect(rollbackSql).not.toMatch(/\bdrop trigger\b/i);
+    expect(rollbackSql).not.toMatch(/\bdrop function\b/i);
+
+    const verifySql = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        'supabase/verification/0011_private_schema_and_legacy_registry_verify.sql'
+      ),
+      'utf8'
+    );
+    expect(verifySql).toMatch(/p\.prosecdef/i);
+    expect(verifySql).toMatch(/from pg_trigger/i);
+    expect(verifySql).toMatch(/from pg_policies/i);
+    expect(verifySql).toMatch(/has_schema_privilege\('authenticated',\s*'private',\s*'USAGE'\)/i);
+    expect(verifySql).toMatch(/has_function_privilege\('authenticated',\s*'private\.is_workspace_member\(uuid\)',\s*'EXECUTE'\)/i);
+    expect(verifySql).toMatch(/table_name = 'module_registry'/i);
+  });
 });
+

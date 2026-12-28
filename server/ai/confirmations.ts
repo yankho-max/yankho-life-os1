@@ -187,10 +187,21 @@ export async function resolveConfirmationToken(
 
   const nextStatus = input.decision === 'approve' ? 'approved' : 'rejected';
   const resolvedAt = new Date(now).toISOString();
-  const updated = (await repo.updateConfirmation(entry.confirmationId, {
-    status: nextStatus,
-    resolvedAt,
-  })) ?? { ...entry, status: nextStatus, resolvedAt };
+  const updated = await repo.updateConfirmation(
+    entry.confirmationId,
+    {
+      status: nextStatus,
+      resolvedAt,
+    },
+    { expectedStatus: 'pending' }
+  );
+  if (!updated) {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: 'Confirmation token has already been resolved or superseded.',
+    };
+  }
 
   return {
     ok: true,

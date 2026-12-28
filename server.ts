@@ -31,8 +31,22 @@ const rateBuckets = new Map<string, number[]>();
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 30;
 
+const MAX_RATE_BUCKETS = 2000;
+
 function checkRateLimit(key: string): boolean {
   const now = Date.now();
+  if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+    for (const [k, list] of rateBuckets.entries()) {
+      const fresh = list.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+      if (fresh.length === 0) rateBuckets.delete(k);
+      else rateBuckets.set(k, fresh);
+    }
+    while (rateBuckets.size >= MAX_RATE_BUCKETS) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (!oldestKey) break;
+      rateBuckets.delete(oldestKey);
+    }
+  }
   const timestamps = (rateBuckets.get(key) ?? []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
   if (timestamps.length >= RATE_LIMIT_MAX_REQUESTS) {
     rateBuckets.set(key, timestamps);
@@ -178,7 +192,10 @@ export function createApiApp(options: CreateAppOptions = {}) {
     } catch (error) {
       const status = (error as { statusCode?: number }).statusCode ?? 500;
       const message = error instanceof Error ? error.message : 'Unexpected server error.';
-      res.status(status).json({ error: message });
+      if (status >= 500) {
+        console.error('[api/ai/chat] server error:', message);
+      }
+      res.status(status).json({ error: status === 500 ? 'Unexpected server error while processing chat request.' : message });
     }
   });
 
@@ -195,6 +212,11 @@ export function createApiApp(options: CreateAppOptions = {}) {
       });
       if (!auth.ok) {
         res.status(auth.status).json({ error: auth.error });
+        return;
+      }
+
+      if (!checkRateLimit(`confirm:${auth.principal.userId}:${req.ip ?? 'local'}`)) {
+        res.status(429).json({ error: 'Rate limit exceeded. Try again shortly.' });
         return;
       }
 
@@ -264,7 +286,10 @@ export function createApiApp(options: CreateAppOptions = {}) {
     } catch (error) {
       const status = (error as { statusCode?: number }).statusCode ?? 500;
       const message = error instanceof Error ? error.message : 'Unexpected server error.';
-      res.status(status).json({ error: message });
+      if (status >= 500) {
+        console.error('[api/ai/confirm] server error:', message);
+      }
+      res.status(status).json({ error: status === 500 ? 'Unexpected server error while confirming action.' : message });
     }
   });
 

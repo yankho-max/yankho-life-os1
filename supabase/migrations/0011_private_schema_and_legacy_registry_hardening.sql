@@ -35,8 +35,16 @@ begin
   end if;
 
   -- Trigger function on auth.users: disallow direct invocation by public, anon, and authenticated roles.
-  -- Existing SECURITY DEFINER trigger execution for new user provisioning remains unaffected.
+  -- Pre-flight verify SECURITY DEFINER so existing auth.users trigger behavior remains strictly guaranteed.
   if to_regprocedure('private.handle_new_user()') is not null then
+    if not exists (
+      select 1
+      from pg_proc p
+      where p.oid = to_regprocedure('private.handle_new_user()')
+        and p.prosecdef = true
+    ) then
+      raise exception 'Migration 0011 aborted: private.handle_new_user() is not SECURITY DEFINER; inspect trigger privileges before revoking roles.';
+    end if;
     revoke all on function private.handle_new_user() from public, anon, authenticated;
   end if;
 end $$;

@@ -17,17 +17,31 @@ Copy `.env.example` and configure securely (never commit real secrets):
 - **Server-only AI Providers**:
   - `GEMINI_API_KEY` (optional `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`)
 
-## Netlify / Static + Server Architecture
-`netlify.toml` is preconfigured for the SPA + PWA frontend build:
+## Production Runtime Architecture & Hosting Audit
+Yankho Life OS uses a **Vite 8 React SPA + Express 4 (`server.ts`)** full-stack architecture (there is no TanStack Start or Nitro runtime in this repository):
+- **`dist/` (Vite + Workbox PWA)**: Static frontend assets, service worker (`dist/sw.js`), and web manifest.
+- **`server.ts` (Express 4 backend)**: Serves `/api/health`, `/api/ai/*`, `/api/james/*`, `/api/integrations/*`, `/auth/callback`, and static `dist/` when `NODE_ENV=production`.
+
+### Netlify (`netlify.toml`) Boundary
+`netlify.toml` is preconfigured strictly for the **static SPA + PWA build**:
 - Build command: `npm run build`
 - Publish directory: `dist`
 - SPA redirect to `/index.html`
 
-Because Yankho Intelligence, James persistence, OAuth callbacks (`/auth/callback`), and the encrypted credential vault require `server.ts` Express routes with server-side environment secrets, deploy `server.ts` on a Node-compatible host (or adapt API routes to serverless functions) when running `/api/*` and `/auth/callback`.
+`netlify.toml` does **not** run Express API routes (`/api/*`) or the OAuth callback (`/auth/callback`). For full-stack production deployments:
+1. **Recommended**: Run `NODE_ENV=production npm start` (`node server.ts` on **Node v22+**) on a Node-compatible host (e.g. Cloud Run, Railway, Fly.io, Render) that injects the server-only environment variables above and serves both `dist/` and `/api/*`.
+2. **Alternative (Netlify static + external backend)**: Deploy `dist/` to Netlify only if API/OAuth traffic is proxied or routed to an external `server.ts` host with `APP_URL` matching the OAuth redirect URI origin.
+
+### Production Runtime Requirements & Operational Controls
+- **Native Node v22 TypeScript boot**: `npm start` executes `node server.ts` directly in Node strip-only TS mode (constructor parameter properties are avoided across `server/` so Node v22+ boots without transpile steps).
+- **Fail-closed production checks**: `NODE_ENV=production` rejects requests with `503` if `SUPABASE_SERVICE_ROLE_KEY`, `CREDENTIAL_ENCRYPTION_KEY`, or `SESSION_SECRET` are missing or invalid.
+- **Session & OAuth cookies**: OAuth state nonce cookies automatically set `Secure` and `SameSite=None` when `APP_URL` uses HTTPS or `NODE_ENV=production`, and `SameSite=Lax` for local HTTP development.
+- **Rate limiting & logging**: Sliding-window rate limiters guard `/api/ai/*` (including `/api/ai/confirm`), `/api/james/*`, `/api/integrations/*`, and `/auth/callback` with bounded bucket storage (`MAX_RATE_BUCKETS = 2000`), while `500` errors log internally without leaking stack traces or secret material to clients.
 
 ## Local / Container Runtime
 - Development: `npm run dev` (`tsx server.ts` on `0.0.0.0:3000`)
 - Type check: `npm run typecheck`
-- Tests: `npm run test` (set `LIVE_SUPABASE_TEST=1` and `TEST_SUPABASE_*` to run live DB round-trip tests against a dedicated test workspace)
+- Tests: `npm run test` (set `LIVE_SUPABASE_TEST=1`, `TEST_SUPABASE_WORKSPACE_CONFIRMED=1`, and `TEST_SUPABASE_*` to run live DB round-trip tests against a dedicated test workspace)
 - Production build: `npm run build`
-- Production server: `NODE_ENV=production npm start` (`node server.ts`, or `npx tsx server.ts` if running TS directly)
+- Production server: `NODE_ENV=production npm start` (`node server.ts` on Node v22+)
+

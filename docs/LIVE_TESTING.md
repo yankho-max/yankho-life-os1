@@ -6,8 +6,9 @@ Target Supabase project: `zkqyiqnhigzpfaozygvj` (`eu-west-1`, `https://zkqyiqnhi
 
 ## Safety Rules
 - **Never run live tests against personal/production user accounts or workspaces.** Create two dedicated test users (`test-owner` and `test-member`) and one dedicated empty test workspace (`TEST_WORKSPACE_ID`) via Supabase Auth & SQL Editor.
+- **Explicit production-workspace guard**: `TEST_WORKSPACE_ID` must be an explicit UUID (the suite refuses auto-resolved workspaces), AND either `TEST_SUPABASE_WORKSPACE_CONFIRMED=1` must be set or the workspace name in `core.workspace_settings` must clearly contain `test`, `sandbox`, `staging`, or `qa`.
 - **Never paste passwords, `SERVICE_ROLE` keys, or real OAuth tokens into chat, source code, or commits.** Export them strictly in your local shell environment (`LIVE_SUPABASE_TEST=1`) only for the duration of the test command.
-- `tests/supabaseLive.integration.test.ts` inserts synthetic rows using fresh per-run UUIDs and deletes every row it creates inside `afterAll()`. It aborts safely if a non-test `google_calendar` connection already exists in `TEST_WORKSPACE_ID`.
+- `tests/supabaseLive.integration.test.ts` tags synthetic rows with a per-run `testRunId`, tracks exact IDs/state tokens created per table (including `activity.records`, `activity.revisions`, `james.memories`, `integrations.connections`, `integrations.credential_vault`, `integrations.oauth_states`, `intelligence.pending_confirmations`, `james.agent_runs`, and `james.decisions`), snapshots and restores `activity.preferences`, and isolates each cleanup table call in `afterAll()` so partial failures never abort cleanup or delete unrelated workspace/user rows.
 
 ## Prerequisites (One-Time Setup in Dedicated Test Workspace)
 1. Create two dedicated test accounts in **Supabase Auth → Users** (no real personal data):
@@ -22,6 +23,7 @@ Run from your local terminal without writing secrets to disk:
 
 ```bash
 LIVE_SUPABASE_TEST=1 \
+TEST_SUPABASE_WORKSPACE_CONFIRMED=1 \
 TEST_SUPABASE_URL="https://zkqyiqnhigzpfaozygvj.supabase.co" \
 TEST_SUPABASE_ANON_KEY="<anon-key>" \
 TEST_SUPABASE_EMAIL="<dedicated-test-owner-email>" \

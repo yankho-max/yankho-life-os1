@@ -426,25 +426,40 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
     if (!client || !user || !isOnline || !data.settings.workspaceId) return;
     if (data.settings.workspaceId === DEFAULT_WORKSPACE_ID) return;
 
+    let active = true;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleSync = () => {
+      if (!active) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (active) {
+          void syncAuthenticatedUserWorkspace(user);
+        }
+      }, 300);
+    };
+
     const channel = client
-      .channel(`ws-sync-${data.settings.workspaceId}`)
+      .channel(`ws-sync-${data.settings.workspaceId}-${user.id}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', filter: `workspace_id=eq.${data.settings.workspaceId}` },
-        () => {
-          void syncAuthenticatedUserWorkspace(user);
-        }
+        scheduleSync
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'activity', table: 'records', filter: `workspace_id=eq.${data.settings.workspaceId}` },
-        () => {
-          void syncAuthenticatedUserWorkspace(user);
-        }
+        {
+          event: '*',
+          schema: 'activity',
+          table: 'records',
+          filter: `user_id=eq.${user.id}`,
+        },
+        scheduleSync
       )
       .subscribe();
 
     return () => {
+      active = false;
+      if (debounceTimer) clearTimeout(debounceTimer);
       void client.removeChannel(channel);
     };
   }, [user, isOnline, data.settings.workspaceId, syncAuthenticatedUserWorkspace]);

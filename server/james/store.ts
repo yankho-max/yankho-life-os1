@@ -62,7 +62,8 @@ export interface JamesRepository {
   getConfirmation(confirmationId: string): Promise<PersistentConfirmationRecord | null>;
   updateConfirmation(
     confirmationId: string,
-    patch: Partial<Pick<PersistentConfirmationRecord, 'status' | 'executionStatus' | 'executionResult' | 'executionError' | 'resolvedAt' | 'executedAt'>>
+    patch: Partial<Pick<PersistentConfirmationRecord, 'status' | 'executionStatus' | 'executionResult' | 'executionError' | 'resolvedAt' | 'executedAt'>>,
+    opts?: { expectedStatus?: PersistentConfirmationRecord['status'] }
   ): Promise<PersistentConfirmationRecord | null>;
   listConfirmations(workspaceId: string, limit?: number, userId?: string): Promise<PersistentConfirmationRecord[]>;
 }
@@ -176,10 +177,12 @@ export class InMemoryJamesStore implements JamesRepository {
 
   async updateConfirmation(
     confirmationId: string,
-    patch: Partial<Pick<PersistentConfirmationRecord, 'status' | 'executionStatus' | 'executionResult' | 'executionError' | 'resolvedAt' | 'executedAt'>>
+    patch: Partial<Pick<PersistentConfirmationRecord, 'status' | 'executionStatus' | 'executionResult' | 'executionError' | 'resolvedAt' | 'executedAt'>>,
+    opts?: { expectedStatus?: PersistentConfirmationRecord['status'] }
   ): Promise<PersistentConfirmationRecord | null> {
     const entry = this.confirmations.get(confirmationId);
     if (!entry) return null;
+    if (opts?.expectedStatus && entry.status !== opts.expectedStatus) return null;
     const next: PersistentConfirmationRecord = { ...entry, ...patch };
     this.confirmations.set(confirmationId, next);
     return { ...next, arguments: structuredClone(next.arguments) };
@@ -200,8 +203,11 @@ export class InMemoryJamesStore implements JamesRepository {
  */
 export class SupabaseJamesStore implements JamesRepository {
   readonly persistenceMode = 'supabase' as const;
+  private client: SupabaseClient;
 
-  constructor(private client: SupabaseClient) {}
+  constructor(client: SupabaseClient) {
+    this.client = client;
+  }
 
   private mapIdentity(row: Record<string, unknown>, workspaceId: string): JamesIdentity {
     return {
@@ -575,7 +581,8 @@ export class SupabaseJamesStore implements JamesRepository {
 
   async updateConfirmation(
     confirmationId: string,
-    patch: Partial<Pick<PersistentConfirmationRecord, 'status' | 'executionStatus' | 'executionResult' | 'executionError' | 'resolvedAt' | 'executedAt'>>
+    patch: Partial<Pick<PersistentConfirmationRecord, 'status' | 'executionStatus' | 'executionResult' | 'executionError' | 'resolvedAt' | 'executedAt'>>,
+    opts?: { expectedStatus?: PersistentConfirmationRecord['status'] }
   ): Promise<PersistentConfirmationRecord | null> {
     const mapped: Record<string, unknown> = {};
     if (patch.status !== undefined) mapped.status = patch.status;
@@ -585,13 +592,15 @@ export class SupabaseJamesStore implements JamesRepository {
     if (patch.resolvedAt !== undefined) mapped.resolved_at = patch.resolvedAt;
     if (patch.executedAt !== undefined) mapped.executed_at = patch.executedAt;
 
-    const { data, error } = await this.client
+    let query = this.client
       .schema('intelligence')
       .from('pending_confirmations')
       .update(mapped)
-      .eq('id', confirmationId)
-      .select('*')
-      .limit(1);
+      .eq('id', confirmationId);
+    if (opts?.expectedStatus) {
+      query = query.eq('status', opts.expectedStatus);
+    }
+    const { data, error } = await query.select('*').limit(1);
     if (error) {
       throw new JamesPersistenceError(`Failed to update pending confirmation in Supabase: ${error.message}`);
     }

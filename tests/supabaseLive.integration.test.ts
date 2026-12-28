@@ -17,32 +17,26 @@ import {
   fetchCanonicalModuleCatalog,
   pullAuthenticatedWorkspace,
   pushSyncQueue,
-  resolveUserWorkspace,
 } from '../src/lib/supabaseSync.ts';
 import { createQueueItem } from '../src/lib/sync.ts';
 import type { ActivityRecord, ActivityRevision, DailyPlan, Goal, Habit, HabitEntry, Task } from '../src/types/os.ts';
 
 /**
- * Live Supabase integration test suite (dedicated test accounts & workspace ONLY).
+ * Live Supabase integration test suite (dedicated test accounts & designated test workspace ONLY).
  *
- * Runs ONLY when LIVE_SUPABASE_TEST=1 and dedicated test credentials are provided:
- *   LIVE_SUPABASE_TEST=1 \
- *   TEST_SUPABASE_URL=https://zkqyiqnhigzpfaozygvj.supabase.co \
- *   TEST_SUPABASE_ANON_KEY=<anon-key> \
- *   TEST_SUPABASE_EMAIL=<dedicated-test-user-email> \
- *   TEST_SUPABASE_PASSWORD=<dedicated-test-user-password> \
- *   TEST_WORKSPACE_ID=<dedicated-test-workspace-uuid> \
- *   npm run test
- *
- * Optional cross-user & server-store checks:
- *   TEST_SECONDARY_SUPABASE_EMAIL=<second-test-member-email>
- *   TEST_SECONDARY_SUPABASE_PASSWORD=<second-test-member-password>
- *   TEST_SUPABASE_SERVICE_ROLE_KEY=<service-role-key>
- *
- * Safety:
- * - Every created row uses a freshly generated UUID prefixed with LIVE_TEST_.
- * - afterAll() deletes ONLY rows created by this test run and never alters pre-existing records.
+ * Safety requirements enforced by this suite:
+ * - Requires BOTH LIVE_SUPABASE_TEST=1 AND an explicit TEST_WORKSPACE_ID UUID
+ *   (never auto-resolves a user's personal/production workspace).
+ * - Requires explicit TEST_SUPABASE_WORKSPACE_CONFIRMED=1 (or workspace_name containing
+ *   'test'/'sandbox'/'staging') to refuse execution against production workspaces.
+ * - Uses an explicit per-execution testRunId on all synthetic records.
+ * - Tracks the EXACT UUID / key of every record created (including exact OAuth state tokens,
+ *   activity records, revisions, preferences snapshot, James memories/runs/confirmations,
+ *   integration connections, and credential vault rows) and deletes ONLY those exact IDs in afterAll().
+ * - Never deletes all records for a user or workspace, and never uses real user data or credentials.
  */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const url = (process.env.TEST_SUPABASE_URL ?? '').trim();
 const anonKey = (process.env.TEST_SUPABASE_ANON_KEY ?? '').trim();
 const email = (process.env.TEST_SUPABASE_EMAIL ?? '').trim();
@@ -54,27 +48,38 @@ const serviceRoleKey = (process.env.TEST_SUPABASE_SERVICE_ROLE_KEY ?? '').trim()
 
 const LIVE_READY =
   process.env.LIVE_SUPABASE_TEST === '1' &&
-  Boolean(url && anonKey && email && password);
+  Boolean(url && anonKey && email && password) &&
+  UUID_RE.test(configuredWorkspaceId);
 
 const SERVICE_ROLE_LIVE_READY = LIVE_READY && Boolean(serviceRoleKey);
 
 describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration', () => {
+  const testRunId = crypto.randomUUID().slice(0, 8);
   let client: SupabaseClient;
   let secondaryClient: SupabaseClient | null = null;
   let secondaryUserId = '';
   let userId = '';
-  let workspaceId = '';
+  const workspaceId = configuredWorkspaceId;
 
-  const testTaskId = crypto.randomUUID();
-  const testPlanId = crypto.randomUUID();
-  const testGoalId = crypto.randomUUID();
-  const testHabitId = crypto.randomUUID();
-  const testHabitEntryId = crypto.randomUUID();
-  const testActivityId = crypto.randomUUID();
-  const testRevisionId = crypto.randomUUID();
-  const testMemoryId = crypto.randomUUID();
-  const testConnectionId = crypto.randomUUID();
-  let createdConfirmationId = '';
+  // Exact tracked identifiers created during this test run (never blanket-delete user/workspace rows)
+  const createdTaskIds: string[] = [];
+  const createdPlanIds: string[] = [];
+  const createdGoalIds: string[] = [];
+  const createdHabitIds: string[] = [];
+  const createdHabitEntryIds: string[] = [];
+  const createdActivityIds: string[] = [];
+  const createdRevisionIds: string[] = [];
+  const createdMemoryIds: string[] = [];
+  const createdConnectionIds: string[] = [];
+  const createdVaultConnectionIds: string[] = [];
+  const createdOAuthStates: string[] = [];
+  const createdConfirmationIds: string[] = [];
+  const createdAgentRunIds: string[] = [];
+  const createdDecisionIds: string[] = [];
+  const createdIdempotencyKeys: string[] = [];
+
+  let priorActivityPreferences: Record<string, unknown> | null = null;
+  let activityPrefsTouched = false;
   const testDate = '2099-12-28';
 
   beforeAll(async () => {
@@ -87,17 +92,50 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
     }
     userId = data.user.id;
 
-    if (configuredWorkspaceId) {
-      workspaceId = configuredWorkspaceId;
-    } else {
-      const resolved = await resolveUserWorkspace(client, userId);
-      if (resolved.error || !resolved.membership) {
-        throw new Error(`Workspace resolution failed: ${resolved.error ?? 'no membership'}`);
-      }
-      workspaceId = resolved.membership.workspaceId;
+    // Verify primary test account is an explicit member of TEST_WORKSPACE_ID
+    const memberCheck = await client
+      .from('workspace_members')
+      .select('workspace_id, role')
+      .eq('workspace_id', workspaceId)
+      .eq('user_id', userId)
+      .limit(1);
+    if (memberCheck.error || !Array.isArray(memberCheck.data) || memberCheck.data.length === 0) {
+      throw new Error(
+        `Designated TEST_WORKSPACE_ID (${workspaceId}) membership check failed for primary test account.`
+      );
+    }
+
+    // Production safety guardrail: refuse to execute against workspaces not designated as test/sandbox/staging
+    const wsMeta = await client
+      .schema('core')
+      .from('workspace_settings')
+      .select('workspace_name')
+      .eq('workspace_id', workspaceId)
+      .limit(1);
+    const wsName = String((wsMeta.data?.[0] as { workspace_name?: string } | undefined)?.workspace_name ?? '');
+    const explicitConfirm = process.env.TEST_SUPABASE_WORKSPACE_CONFIRMED === '1';
+    if (!explicitConfirm && !/\b(test|sandbox|staging|qa)\b/i.test(wsName)) {
+      throw new Error(
+        `Refusing to run live tests against workspace "${wsName || workspaceId}": set a test workspace name containing test/sandbox/staging or set TEST_SUPABASE_WORKSPACE_CONFIRMED=1 for a dedicated test workspace.`
+      );
+    }
+
+    // Snapshot any existing activity.preferences row for this dedicated test user so cleanup restores rather than wipes
+    const prefSnap = await client
+      .schema('activity')
+      .from('preferences')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .eq('user_id', userId)
+      .limit(1);
+    if (!prefSnap.error && Array.isArray(prefSnap.data) && prefSnap.data.length > 0) {
+      priorActivityPreferences = { ...(prefSnap.data[0] as Record<string, unknown>) };
     }
 
     if (secondaryEmail && secondaryPassword) {
+      if (secondaryEmail.toLowerCase() === email.toLowerCase()) {
+        throw new Error('TEST_SECONDARY_SUPABASE_EMAIL must be distinct from TEST_SUPABASE_EMAIL.');
+      }
       const c2 = createClient(url, anonKey, {
         auth: { persistSession: false, autoRefreshToken: false },
       });
@@ -114,78 +152,211 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
   });
 
   afterAll(async () => {
+    const safeRun = async (fn: () => PromiseLike<unknown>) => {
+      try {
+        await fn();
+      } catch {
+        // Continue cleanup of all remaining tracked records even after partial failures
+      }
+    };
+
     if (serviceRoleKey && url) {
       const admin = createClient(url, serviceRoleKey, {
         auth: { persistSession: false, autoRefreshToken: false },
       });
-      if (createdConfirmationId) {
-        await admin.schema('intelligence').from('pending_confirmations').delete().eq('id', createdConfirmationId);
+
+      if (createdConfirmationIds.length > 0) {
+        await safeRun(() =>
+          admin.schema('intelligence').from('pending_confirmations').delete().in('id', createdConfirmationIds)
+        );
       }
-      await admin.schema('integrations').from('credential_vault').delete().eq('connection_id', testConnectionId);
-      await admin.schema('integrations').from('connections').delete().eq('id', testConnectionId);
-      await admin.schema('integrations').from('oauth_states').delete().eq('workspace_id', workspaceId).eq('user_id', userId);
-      await admin.schema('james').from('memories').delete().eq('id', testMemoryId);
+      if (createdDecisionIds.length > 0) {
+        await safeRun(() => admin.schema('james').from('decisions').delete().in('id', createdDecisionIds));
+      }
+      if (createdAgentRunIds.length > 0) {
+        await safeRun(() => admin.schema('james').from('agent_runs').delete().in('id', createdAgentRunIds));
+      }
+      if (createdOAuthStates.length > 0) {
+        await safeRun(() =>
+          admin.schema('integrations').from('oauth_states').delete().in('state', createdOAuthStates)
+        );
+      }
+      if (createdVaultConnectionIds.length > 0) {
+        await safeRun(() =>
+          admin
+            .schema('integrations')
+            .from('credential_vault')
+            .delete()
+            .in('connection_id', createdVaultConnectionIds)
+        );
+      }
+      if (createdConnectionIds.length > 0) {
+        await safeRun(() =>
+          admin.schema('integrations').from('permission_grants').delete().in('connection_id', createdConnectionIds)
+        );
+        await safeRun(() =>
+          admin.schema('integrations').from('sync_cursors').delete().in('connection_id', createdConnectionIds)
+        );
+        await safeRun(() =>
+          admin.schema('integrations').from('sync_history').delete().in('connection_id', createdConnectionIds)
+        );
+        await safeRun(() =>
+          admin.schema('integrations').from('external_records').delete().in('connection_id', createdConnectionIds)
+        );
+        await safeRun(() =>
+          admin.schema('integrations').from('audit_events').delete().in('connection_id', createdConnectionIds)
+        );
+        await safeRun(() =>
+          admin.schema('integrations').from('connections').delete().in('id', createdConnectionIds)
+        );
+      }
+      if (createdMemoryIds.length > 0) {
+        await safeRun(() => admin.schema('james').from('memories').delete().in('id', createdMemoryIds));
+      }
+      if (createdRevisionIds.length > 0) {
+        await safeRun(() => admin.schema('activity').from('revisions').delete().in('id', createdRevisionIds));
+      }
     }
 
     if (client && workspaceId) {
-      // Delete ONLY test-owned rows created by this test run
-      await client.schema('james').from('memories').delete().eq('id', testMemoryId).eq('workspace_id', workspaceId).eq('created_by', userId);
-      await client.schema('activity').from('records').delete().eq('id', testActivityId).eq('workspace_id', workspaceId).eq('user_id', userId);
-      await client.from('habit_entries').delete().eq('id', testHabitEntryId).eq('workspace_id', workspaceId);
-      await client.from('habits').delete().eq('id', testHabitId).eq('workspace_id', workspaceId);
-      await client.from('goals').delete().eq('id', testGoalId).eq('workspace_id', workspaceId);
-      await client.from('daily_plans').delete().eq('id', testPlanId).eq('workspace_id', workspaceId);
-      await client.from('tasks').delete().eq('id', testTaskId).eq('workspace_id', workspaceId);
-      await client.auth.signOut();
+      if (createdMemoryIds.length > 0) {
+        await safeRun(() =>
+          client
+            .schema('james')
+            .from('memories')
+            .delete()
+            .in('id', createdMemoryIds)
+            .eq('workspace_id', workspaceId)
+            .eq('created_by', userId)
+        );
+      }
+      if (createdActivityIds.length > 0) {
+        await safeRun(() =>
+          client
+            .schema('activity')
+            .from('records')
+            .delete()
+            .in('id', createdActivityIds)
+            .eq('workspace_id', workspaceId)
+            .eq('user_id', userId)
+        );
+      }
+      if (activityPrefsTouched) {
+        if (priorActivityPreferences) {
+          await safeRun(() =>
+            client.schema('activity').from('preferences').upsert(priorActivityPreferences!, {
+              onConflict: 'workspace_id,user_id',
+            })
+          );
+        } else {
+          await safeRun(() =>
+            client
+              .schema('activity')
+              .from('preferences')
+              .delete()
+              .eq('workspace_id', workspaceId)
+              .eq('user_id', userId)
+          );
+        }
+      }
+      if (createdHabitEntryIds.length > 0) {
+        await safeRun(() =>
+          client.from('habit_entries').delete().in('id', createdHabitEntryIds).eq('workspace_id', workspaceId)
+        );
+      }
+      if (createdHabitIds.length > 0) {
+        await safeRun(() =>
+          client.from('habits').delete().in('id', createdHabitIds).eq('workspace_id', workspaceId)
+        );
+      }
+      if (createdGoalIds.length > 0) {
+        await safeRun(() =>
+          client.from('goals').delete().in('id', createdGoalIds).eq('workspace_id', workspaceId)
+        );
+      }
+      if (createdPlanIds.length > 0) {
+        await safeRun(() =>
+          client.from('daily_plans').delete().in('id', createdPlanIds).eq('workspace_id', workspaceId)
+        );
+      }
+      if (createdTaskIds.length > 0) {
+        await safeRun(() =>
+          client.from('tasks').delete().in('id', createdTaskIds).eq('workspace_id', workspaceId)
+        );
+      }
+      if (serviceRoleKey && url && createdIdempotencyKeys.length > 0) {
+        const admin = createClient(url, serviceRoleKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        await safeRun(() =>
+          admin
+            .schema('core')
+            .from('idempotency_keys')
+            .delete()
+            .eq('workspace_id', workspaceId)
+            .in('key', createdIdempotencyKeys)
+        );
+      }
+      await safeRun(() => client.auth.signOut());
     }
 
     if (secondaryClient) {
-      await secondaryClient.auth.signOut();
+      await safeRun(() => secondaryClient!.auth.signOut());
     }
   });
 
   it('pushes, pulls, updates, detects conflicts, retries idempotently, and deletes live public.* records', async () => {
     const now = new Date().toISOString();
+    const taskId = crypto.randomUUID();
+    const planId = crypto.randomUUID();
+    const goalId = crypto.randomUUID();
+    const habitId = crypto.randomUUID();
+    const habitEntryId = crypto.randomUUID();
+    createdTaskIds.push(taskId);
+    createdPlanIds.push(planId);
+    createdGoalIds.push(goalId);
+    createdHabitIds.push(habitId);
+    createdHabitEntryIds.push(habitEntryId);
 
     const task: Task = {
-      id: testTaskId,
+      id: taskId,
       workspaceId,
-      title: 'LIVE_TEST_TASK',
+      title: `LIVE_TEST_${testRunId}_TASK`,
       category: 'Test',
       priority: 'high',
       status: 'todo',
       dueDate: testDate,
       isDailyPriority: true,
-      notes: 'Created by live integration test',
+      notes: `Synthetic run ${testRunId}`,
       createdAt: now,
       updatedAt: now,
     };
     const plan: DailyPlan = {
-      id: testPlanId,
+      id: planId,
       workspaceId,
       planDate: testDate,
-      focusTheme: 'LIVE_TEST_PLAN',
+      focusTheme: `LIVE_TEST_${testRunId}_PLAN`,
       topPriorities: ['Verify theme column'],
-      reflection: 'Live check',
+      reflection: `Run ${testRunId}`,
       createdAt: now,
       updatedAt: now,
     };
     const goal: Goal = {
-      id: testGoalId,
+      id: goalId,
       workspaceId,
-      title: 'LIVE_TEST_GOAL',
+      title: `LIVE_TEST_${testRunId}_GOAL`,
       category: 'Test',
       status: 'active',
       progressPercent: 40,
       targetDate: testDate,
-      description: 'Live goal check',
+      description: `Synthetic run ${testRunId}`,
       createdAt: now,
       updatedAt: now,
     };
     const habit: Habit = {
-      id: testHabitId,
+      id: habitId,
       workspaceId,
-      name: 'LIVE_TEST_HABIT',
+      name: `LIVE_TEST_${testRunId}_HABIT`,
       category: 'Test',
       cadence: 'daily',
       targetPerWeek: 5,
@@ -194,23 +365,25 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
       updatedAt: now,
     };
     const entry: HabitEntry = {
-      id: testHabitEntryId,
+      id: habitEntryId,
       workspaceId,
-      habitId: testHabitId,
+      habitId,
       completedOn: testDate,
       completedCount: 1,
-      note: 'Live entry check',
+      note: `Run ${testRunId}`,
       createdAt: now,
       updatedAt: now,
     };
 
     const pushQueue = [
-      createQueueItem({ table: 'tasks', entityId: testTaskId, operation: 'upsert', payload: task, localUpdatedAt: now }),
-      createQueueItem({ table: 'dailyPlans', entityId: testPlanId, operation: 'upsert', payload: plan, localUpdatedAt: now }),
-      createQueueItem({ table: 'goals', entityId: testGoalId, operation: 'upsert', payload: goal, localUpdatedAt: now }),
-      createQueueItem({ table: 'habits', entityId: testHabitId, operation: 'upsert', payload: habit, localUpdatedAt: now }),
-      createQueueItem({ table: 'habitEntries', entityId: testHabitEntryId, operation: 'upsert', payload: entry, localUpdatedAt: now }),
+      createQueueItem({ table: 'tasks', entityId: taskId, operation: 'upsert', payload: task, localUpdatedAt: now }),
+      createQueueItem({ table: 'dailyPlans', entityId: planId, operation: 'upsert', payload: plan, localUpdatedAt: now }),
+      createQueueItem({ table: 'goals', entityId: goalId, operation: 'upsert', payload: goal, localUpdatedAt: now }),
+      createQueueItem({ table: 'habits', entityId: habitId, operation: 'upsert', payload: habit, localUpdatedAt: now }),
+      createQueueItem({ table: 'habitEntries', entityId: habitEntryId, operation: 'upsert', payload: entry, localUpdatedAt: now }),
     ];
+    createdIdempotencyKeys.push(...pushQueue.map((q) => q.idempotencyKey));
+
     const pushRes = await pushSyncQueue({ client, workspaceId, userId, queue: pushQueue });
     expect(pushRes.failedCount).toBe(0);
     expect(pushRes.errors).toEqual([]);
@@ -222,27 +395,33 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
       localData: createEmptyWorkspaceData('Live Test'),
       pendingQueue: [],
     });
-    expect(pullRes.merged.tasks.find((t) => t.id === testTaskId)?.title).toBe('LIVE_TEST_TASK');
-    expect(pullRes.merged.dailyPlans.find((p) => p.id === testPlanId)?.focusTheme).toBe('LIVE_TEST_PLAN');
-    expect(pullRes.merged.goals.find((g) => g.id === testGoalId)?.progressPercent).toBe(40);
-    expect(pullRes.merged.habits.find((h) => h.id === testHabitId)?.targetPerWeek).toBe(5);
-    expect(pullRes.merged.habitEntries.find((e) => e.id === testHabitEntryId)?.completedOn).toBe(testDate);
+    expect(pullRes.merged.tasks.find((t) => t.id === taskId)?.title).toBe(task.title);
+    expect(pullRes.merged.dailyPlans.find((p) => p.id === planId)?.focusTheme).toBe(plan.focusTheme);
+    expect(pullRes.merged.goals.find((g) => g.id === goalId)?.progressPercent).toBe(40);
+    expect(pullRes.merged.habits.find((h) => h.id === habitId)?.targetPerWeek).toBe(5);
+    expect(pullRes.merged.habitEntries.find((e) => e.id === habitEntryId)?.completedOn).toBe(testDate);
+
+    // Retry with same idempotencyKey must remain deduplicated without duplicate failure
+    const idempotentRetry = await pushSyncQueue({ client, workspaceId, userId, queue: [pushQueue[0]] });
+    expect(idempotentRetry.failedCount).toBe(0);
+    expect(idempotentRetry.syncedCount).toBe(1);
 
     const newerTs = new Date(Date.now() + 5_000).toISOString();
     const updateItem = createQueueItem({
       table: 'tasks',
-      entityId: testTaskId,
+      entityId: taskId,
       operation: 'upsert',
-      payload: { ...task, title: 'LIVE_TEST_TASK_UPDATED', status: 'done', updatedAt: newerTs },
+      payload: { ...task, title: `LIVE_TEST_${testRunId}_TASK_UPDATED`, status: 'done', updatedAt: newerTs },
       localUpdatedAt: newerTs,
     });
+    createdIdempotencyKeys.push(updateItem.idempotencyKey);
     const updateRes = await pushSyncQueue({ client, workspaceId, userId, queue: [updateItem] });
     expect(updateRes.syncedCount).toBe(1);
 
     const staleTs = new Date(Date.now() - 60_000).toISOString();
     const staleItem = createQueueItem({
       table: 'tasks',
-      entityId: testTaskId,
+      entityId: taskId,
       operation: 'upsert',
       payload: { ...task, title: 'STALE_EDIT', updatedAt: staleTs },
       localUpdatedAt: staleTs,
@@ -250,22 +429,19 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
     const conflictRes = await pushSyncQueue({ client, workspaceId, userId, queue: [staleItem] });
     expect(conflictRes.conflictCount).toBe(1);
 
-    const delRes = await pushSyncQueue({
-      client,
-      workspaceId,
-      userId,
-      queue: [
-        createQueueItem({ table: 'habitEntries', entityId: testHabitEntryId, operation: 'delete', payload: { id: testHabitEntryId }, localUpdatedAt: newerTs }),
-        createQueueItem({ table: 'habits', entityId: testHabitId, operation: 'delete', payload: { id: testHabitId }, localUpdatedAt: newerTs }),
-        createQueueItem({ table: 'goals', entityId: testGoalId, operation: 'delete', payload: { id: testGoalId }, localUpdatedAt: newerTs }),
-        createQueueItem({ table: 'dailyPlans', entityId: testPlanId, operation: 'delete', payload: { id: testPlanId }, localUpdatedAt: newerTs }),
-        createQueueItem({ table: 'tasks', entityId: testTaskId, operation: 'delete', payload: { id: testTaskId }, localUpdatedAt: newerTs }),
-      ],
-    });
+    const delQueue = [
+      createQueueItem({ table: 'habitEntries', entityId: habitEntryId, operation: 'delete', payload: { id: habitEntryId }, localUpdatedAt: newerTs }),
+      createQueueItem({ table: 'habits', entityId: habitId, operation: 'delete', payload: { id: habitId }, localUpdatedAt: newerTs }),
+      createQueueItem({ table: 'goals', entityId: goalId, operation: 'delete', payload: { id: goalId }, localUpdatedAt: newerTs }),
+      createQueueItem({ table: 'dailyPlans', entityId: planId, operation: 'delete', payload: { id: planId }, localUpdatedAt: newerTs }),
+      createQueueItem({ table: 'tasks', entityId: taskId, operation: 'delete', payload: { id: taskId }, localUpdatedAt: newerTs }),
+    ];
+    createdIdempotencyKeys.push(...delQueue.map((q) => q.idempotencyKey));
+    const delRes = await pushSyncQueue({ client, workspaceId, userId, queue: delQueue });
     expect(delRes.failedCount).toBe(0);
   });
 
-  it('loads canonical 15-module catalog and workspace_settings while blocking authenticated credential_vault/oauth_states access', async () => {
+  it('loads canonical 15-module catalog and workspace_settings while blocking authenticated & anon vault/oauth access', async () => {
     const catalog = await fetchCanonicalModuleCatalog(client);
     expect(catalog.source).toBe('supabase');
     expect(catalog.error).toBeNull();
@@ -288,25 +464,38 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
     const oauthRes = await client.schema('integrations').from('oauth_states').select('state').limit(1);
     expect(oauthRes.error).not.toBeNull();
 
-    // Unauthenticated anon client MUST NOT read core.module_catalog or private tables
+    // Unauthenticated anon client MUST NOT read core.module_catalog, vault, or oauth_states
     const anonClient = createClient(url, anonKey, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
     const anonCatalog = await anonClient.schema('core').from('module_catalog').select('slug').limit(1);
     expect(anonCatalog.error || (anonCatalog.data ?? []).length === 0).toBeTruthy();
+
+    const anonVault = await anonClient.schema('integrations').from('credential_vault').select('connection_id').limit(1);
+    expect(anonVault.error).not.toBeNull();
+
+    const anonOauth = await anonClient.schema('integrations').from('oauth_states').select('state').limit(1);
+    expect(anonOauth.error).not.toBeNull();
   });
 
   it('pushes, paginates, enforces ownership RLS, and keeps activity.revisions append-only on live Supabase', async () => {
     const startIso = '2099-12-27T22:00:00.000Z';
     const endIso = '2099-12-28T06:00:00.000Z';
     const now = new Date().toISOString();
+    const activityId = crypto.randomUUID();
+    const revisionId = crypto.randomUUID();
+    const memoryId = crypto.randomUUID();
+    createdActivityIds.push(activityId);
+    createdRevisionIds.push(revisionId);
+    createdMemoryIds.push(memoryId);
+    activityPrefsTouched = true;
 
     const rec: ActivityRecord = {
-      id: testActivityId,
+      id: activityId,
       workspaceId,
       userId,
       activityType: 'sleep',
-      title: 'LIVE_TEST_SLEEP',
+      title: `LIVE_TEST_${testRunId}_SLEEP`,
       contextModule: 'wellness',
       contextRefId: null,
       startedAt: startIso,
@@ -316,79 +505,82 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
       captureMethod: 'manual',
       sourceClass: 'user_corrected',
       qualityRating: 4,
-      notes: 'Dedicated live test record',
+      notes: `Dedicated live test record ${testRunId}`,
       originalStartedAt: startIso,
       originalEndedAt: '2099-12-28T07:00:00.000Z',
-      metadata: { timerMode: 'sleep' },
+      metadata: { timerMode: 'sleep', testRunId },
       version: 2,
       createdAt: now,
       updatedAt: now,
     };
 
     const rev: ActivityRevision = {
-      id: testRevisionId,
+      id: revisionId,
       workspaceId,
-      activityId: testActivityId,
+      activityId,
       editedBy: userId,
-      reason: 'LIVE_TEST_CORRECTION',
+      reason: `LIVE_TEST_${testRunId}_CORRECTION`,
       previousSnapshot: { durationSeconds: 9 * 3600 },
       nextSnapshot: { durationSeconds: 8 * 3600 },
       createdAt: now,
       updatedAt: now,
     };
 
+    const activityQueue = [
+      createQueueItem({ table: 'activities', entityId: activityId, operation: 'upsert', payload: rec, localUpdatedAt: now }),
+      createQueueItem({ table: 'activityRevisions', entityId: revisionId, operation: 'upsert', payload: rev, localUpdatedAt: now }),
+      createQueueItem({
+        table: 'activity_preferences',
+        entityId: `${workspaceId}:${userId}`,
+        operation: 'upsert',
+        payload: {
+          timezone: 'UTC',
+          sleepTargetMinutes: 480,
+          studyDailyTargetMinutes: 180,
+          pomodoroWorkMinutes: 25,
+          pomodoroBreakMinutes: 5,
+          pomodoroLongBreakMinutes: 15,
+          preventDuplicateActive: true,
+          alertsEnabled: false,
+          soundEnabled: false,
+          updatedAt: now,
+        },
+        localUpdatedAt: now,
+      }),
+    ];
+    createdIdempotencyKeys.push(...activityQueue.map((q) => q.idempotencyKey));
+
     const pushRes = await pushSyncQueue({
       client,
       workspaceId,
       userId,
-      queue: [
-        createQueueItem({ table: 'activities', entityId: testActivityId, operation: 'upsert', payload: rec, localUpdatedAt: now }),
-        createQueueItem({ table: 'activityRevisions', entityId: testRevisionId, operation: 'upsert', payload: rev, localUpdatedAt: now }),
-        createQueueItem({
-          table: 'activity_preferences',
-          entityId: `${workspaceId}:${userId}`,
-          operation: 'upsert',
-          payload: {
-            timezone: 'UTC',
-            sleepTargetMinutes: 480,
-            studyDailyTargetMinutes: 180,
-            pomodoroWorkMinutes: 25,
-            pomodoroBreakMinutes: 5,
-            pomodoroLongBreakMinutes: 15,
-            preventDuplicateActive: true,
-            alertsEnabled: false,
-            soundEnabled: false,
-            updatedAt: now,
-          },
-          localUpdatedAt: now,
-        }),
-      ],
+      queue: activityQueue,
     });
     expect(pushRes.failedCount).toBe(0);
     expect(pushRes.errors).toEqual([]);
 
     const actPage = await fetchActivityPage({ client, workspaceId, userId, limit: 20, offset: 0 });
     expect(actPage.error).toBeNull();
-    expect(actPage.rows.some((r) => r.id === testActivityId)).toBe(true);
+    expect(actPage.rows.some((r) => r.id === activityId)).toBe(true);
 
-    const revPage = await fetchActivityRevisionsPage({ client, workspaceId, userId, activityId: testActivityId });
+    const revPage = await fetchActivityRevisionsPage({ client, workspaceId, userId, activityId });
     expect(revPage.error).toBeNull();
-    expect(revPage.rows.some((r) => r.id === testRevisionId)).toBe(true);
+    expect(revPage.rows.some((r) => r.id === revisionId)).toBe(true);
 
     const revUpdate = await client
       .schema('activity')
       .from('revisions')
       .update({ reason: 'SHOULD_FAIL' })
-      .eq('id', testRevisionId);
+      .eq('id', revisionId);
     expect(revUpdate.error).not.toBeNull();
 
     // James memory RLS ownership check
     const memInsert = await client.schema('james').from('memories').insert({
-      id: testMemoryId,
+      id: memoryId,
       workspace_id: workspaceId,
       category: 'contextual_observation',
-      title: 'LIVE_TEST_MEMORY',
-      content: 'Synthetic live integration memory check.',
+      title: `LIVE_TEST_${testRunId}_MEMORY`,
+      content: `Synthetic live integration memory check (${testRunId}).`,
       provenance_type: 'user_stated',
       provenance_label: 'Live integration test',
       confidence: 1,
@@ -400,19 +592,19 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
     expect(memInsert.error).toBeNull();
 
     if (secondaryClient && secondaryUserId) {
-      const leakAct = await secondaryClient.schema('activity').from('records').select('id').eq('id', testActivityId);
+      const leakAct = await secondaryClient.schema('activity').from('records').select('id').eq('id', activityId);
       expect(leakAct.data ?? []).toHaveLength(0);
 
-      const leakRev = await secondaryClient.schema('activity').from('revisions').select('id').eq('id', testRevisionId);
+      const leakRev = await secondaryClient.schema('activity').from('revisions').select('id').eq('id', revisionId);
       expect(leakRev.data ?? []).toHaveLength(0);
 
-      const leakMem = await secondaryClient.schema('james').from('memories').select('id').eq('id', testMemoryId);
+      const leakMem = await secondaryClient.schema('james').from('memories').select('id').eq('id', memoryId);
       expect(leakMem.data ?? []).toHaveLength(0);
     }
   });
 
   it.skipIf(!SERVICE_ROLE_LIVE_READY)(
-    'verifies server-side James persistence, OAuth-state persistence/replay, encrypted vault, and confirmations',
+    'verifies server-side James persistence, OAuth-state expiry/replay, encrypted vault, and confirmations',
     async () => {
       const prevEncKey = process.env.CREDENTIAL_ENCRYPTION_KEY;
       const prevSessionSecret = process.env.SESSION_SECRET;
@@ -429,7 +621,7 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
         const intStore = new SupabaseIntegrationsStore(serviceClient);
         const oauthStore = new SupabaseOAuthStateStore(serviceClient);
 
-        // 1. OAuth state persistence across fresh store instances + replay rejection
+        // 1. OAuth state persistence across fresh store instances, expiry & replay rejection (exact state tracked)
         const oauthRec = await createOAuthStateRecord(
           {
             providerId: 'google_calendar',
@@ -439,26 +631,46 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
           },
           oauthStore
         );
+        createdOAuthStates.push(oauthRec.state);
+
         const freshOauthStore = new SupabaseOAuthStateStore(serviceClient);
         const consumed = await consumeOAuthStateRecord(oauthRec.state, oauthRec.nonce, freshOauthStore);
         expect(consumed?.workspaceId).toBe(workspaceId);
         expect(await consumeOAuthStateRecord(oauthRec.state, oauthRec.nonce, freshOauthStore)).toBeNull();
 
+        // Expired OAuth state rejection (exact state tracked)
+        const expiredRec = await createOAuthStateRecord(
+          {
+            providerId: 'google_calendar',
+            workspaceId,
+            userId,
+            includeWriteScope: false,
+            nowMs: Date.now() - 20 * 60 * 1000,
+          },
+          oauthStore
+        );
+        createdOAuthStates.push(expiredRec.state);
+        expect(await consumeOAuthStateRecord(expiredRec.state, expiredRec.nonce, freshOauthStore)).toBeNull();
+
         // 2. Integration connection + AES-256-GCM vault round-trip (synthetic dummy tokens only)
+        const connId = crypto.randomUUID();
         const existingConn = await intStore.getConnection(workspaceId, 'google_calendar');
-        if (existingConn && existingConn.id !== testConnectionId) {
+        if (existingConn) {
           throw new Error(
-            'Refusing to run connection vault write test: workspace already has an existing google_calendar connection. Use a dedicated clean TEST_WORKSPACE_ID.'
+            'Refusing to run connection vault write test: workspace already has a google_calendar connection. Use a dedicated clean TEST_WORKSPACE_ID.'
           );
         }
+        createdConnectionIds.push(connId);
+        createdVaultConnectionIds.push(connId);
+
         const nowIso = new Date().toISOString();
         await intStore.upsertConnection({
-          id: testConnectionId,
+          id: connId,
           workspaceId,
           providerId: 'google_calendar',
           status: 'connected',
-          externalAccountId: 'live-test-acct',
-          externalAccountLabel: 'live-test@example.invalid',
+          externalAccountId: `live-test-acct-${testRunId}`,
+          externalAccountLabel: `live-test-${testRunId}@example.invalid`,
           grantedScopes: ['https://www.googleapis.com/auth/calendar.events.readonly'],
           readEnabled: true,
           writeEnabled: false,
@@ -472,29 +684,60 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
           createdAt: nowIso,
           updatedAt: nowIso,
         });
-        await intStore.saveEncryptedTokens(testConnectionId, workspaceId, {
-          accessToken: 'dummy-test-access-token',
-          refreshToken: 'dummy-test-refresh-token',
+        await intStore.saveEncryptedTokens(connId, workspaceId, {
+          accessToken: `dummy-test-access-${testRunId}`,
+          refreshToken: `dummy-test-refresh-${testRunId}`,
           expiresAtMs: Date.now() + 600_000,
           grantedScopes: ['https://www.googleapis.com/auth/calendar.events.readonly'],
           tokenType: 'Bearer',
         });
-        const decrypted = await intStore.getDecryptedTokens(testConnectionId);
-        expect(decrypted?.accessToken).toBe('dummy-test-access-token');
-        expect(decrypted?.refreshToken).toBe('dummy-test-refresh-token');
+        const decrypted = await intStore.getDecryptedTokens(connId);
+        expect(decrypted?.accessToken).toBe(`dummy-test-access-${testRunId}`);
+        expect(decrypted?.refreshToken).toBe(`dummy-test-refresh-${testRunId}`);
 
-        // 3. Persistent confirmation + replay rejection across fresh store instance
+        // 3. Persistent James run/decision/confirmation + replay rejection across fresh store instance
+        const run = await jamesStore.recordAgentRun({
+          workspaceId,
+          userId,
+          agentRole: 'planner',
+          provider: 'gemini',
+          model: 'test-model',
+          promptSummary: `LIVE_TEST_${testRunId}_RUN`,
+          contextSources: [],
+          proposedToolCount: 1,
+          uncertaintyNotes: [],
+          escalatedToUser: false,
+          status: 'awaiting_confirmation',
+          errorMessage: null,
+          durationMs: 10,
+          completedAt: nowIso,
+        });
+        createdAgentRunIds.push(run.id);
+
+        const decision = await jamesStore.recordDecision({
+          workspaceId,
+          runId: run.id,
+          title: `LIVE_TEST_${testRunId}_DECISION`,
+          rationale: 'Synthetic live integration verification',
+          confidence: 0.9,
+          sourceAttributions: [],
+          status: 'recorded',
+          createdBy: userId,
+        });
+        createdDecisionIds.push(decision.id);
+
         const issued = await issueConfirmationToken(
           {
             userId,
             workspaceId,
             toolName: 'create_task',
-            arguments: { title: 'LIVE_TEST_CONFIRMATION_ONLY' },
+            arguments: { title: `LIVE_TEST_${testRunId}_CONFIRMATION` },
             sensitivity: 'write',
+            agentRunId: run.id,
           },
           jamesStore
         );
-        createdConfirmationId = issued.confirmationId;
+        createdConfirmationIds.push(issued.confirmationId);
 
         const freshJames = new SupabaseJamesStore(serviceClient);
         const resolved = await resolveConfirmationToken(
@@ -523,12 +766,6 @@ describe.skipIf(!LIVE_READY)('LIVE Supabase authenticated round-trip integration
           freshJames
         );
         expect(replay.ok).toBe(false);
-
-        await serviceClient
-          .schema('intelligence')
-          .from('pending_confirmations')
-          .delete()
-          .eq('id', issued.confirmationId);
       } finally {
         if (prevEncKey === undefined) delete process.env.CREDENTIAL_ENCRYPTION_KEY;
         else process.env.CREDENTIAL_ENCRYPTION_KEY = prevEncKey;

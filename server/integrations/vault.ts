@@ -261,8 +261,11 @@ export class InMemoryIntegrationsStore implements IntegrationsStore {
 
 export class SupabaseIntegrationsStore implements IntegrationsStore {
   readonly persistenceMode = 'supabase' as const;
+  private readonly client: SupabaseClient;
 
-  constructor(private readonly client: SupabaseClient) {}
+  constructor(client: SupabaseClient) {
+    this.client = client;
+  }
 
   private mapConnection(r: Record<string, unknown>): ConnectionMetadata {
     return {

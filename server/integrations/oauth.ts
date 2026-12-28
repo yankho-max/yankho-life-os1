@@ -54,8 +54,11 @@ function pruneMemoryStates(nowMs: number) {
 
 export class InMemoryOAuthStateStore implements OAuthStateStore {
   readonly persistenceMode = 'memory' as const;
+  private readonly backing: Map<string, PendingOAuthState>;
 
-  constructor(private readonly backing: Map<string, PendingOAuthState> = pendingStates) {}
+  constructor(backing: Map<string, PendingOAuthState> = pendingStates) {
+    this.backing = backing;
+  }
 
   async saveState(state: string, record: PendingOAuthState): Promise<void> {
     if (this.backing === pendingStates) {
@@ -74,10 +77,23 @@ export class InMemoryOAuthStateStore implements OAuthStateStore {
 
 export class SupabaseOAuthStateStore implements OAuthStateStore {
   readonly persistenceMode = 'supabase' as const;
+  private readonly client: SupabaseClient;
 
-  constructor(private readonly client: SupabaseClient) {}
+  constructor(client: SupabaseClient) {
+    this.client = client;
+  }
 
   async saveState(state: string, record: PendingOAuthState): Promise<void> {
+    // Best-effort cleanup of stale expired state tokens so oauth_states stays bounded
+    try {
+      await this.client
+        .schema('integrations')
+        .from('oauth_states')
+        .delete()
+        .lt('expires_at', new Date().toISOString());
+    } catch {
+      // Non-fatal cleanup; primary insert below enforces persistence
+    }
     const { error } = await this.client
       .schema('integrations')
       .from('oauth_states')

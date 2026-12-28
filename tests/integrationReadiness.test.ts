@@ -19,6 +19,7 @@ import {
 import { InMemoryIntegrationsStore } from '../server/integrations/vault.ts';
 import { buildUnifiedContext } from '../server/james/contextEngine.ts';
 import { InMemoryJamesStore } from '../server/james/store.ts';
+import { issueConfirmationToken, resolveConfirmationToken } from '../server/ai/confirmations.ts';
 
 const WS = '22222222-2222-4222-8222-222222222222';
 const OWNER = '11111111-1111-4111-8111-111111111111';
@@ -219,5 +220,54 @@ describe('James unified context role & external connection ownership isolation',
     });
     expect(ownerCtx.sourceCounts.externalRecords).toBe(1);
     expect(ownerCtx.items.some((i) => i.title.includes('Owner Private Board Meeting'))).toBe(true);
+  });
+});
+
+describe('Persistent confirmation atomic claim concurrency', () => {
+  it('allows only one caller to claim a pending confirmation when two approvals race in parallel', async () => {
+    const repo = new InMemoryJamesStore();
+    const issued = await issueConfirmationToken(
+      {
+        userId: OWNER,
+        workspaceId: WS,
+        toolName: 'delete_record',
+        arguments: { table: 'tasks', id: 'task-1' },
+        sensitivity: 'sensitive',
+      },
+      repo
+    );
+
+    const [resA, resB] = await Promise.all([
+      resolveConfirmationToken(
+        {
+          confirmationId: issued.confirmationId,
+          signature: issued.signature,
+          userId: OWNER,
+          workspaceId: WS,
+          role: 'owner',
+          decision: 'approve',
+        },
+        repo
+      ),
+      resolveConfirmationToken(
+        {
+          confirmationId: issued.confirmationId,
+          signature: issued.signature,
+          userId: OWNER,
+          workspaceId: WS,
+          role: 'owner',
+          decision: 'approve',
+        },
+        repo
+      ),
+    ]);
+
+    const outcomes = [resA, resB];
+    const winners = outcomes.filter((r) => r.ok);
+    const conflicts = outcomes.filter((r) => !r.ok);
+
+    expect(winners).toHaveLength(1);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]).toMatchObject({ ok: false, statusCode: 409 });
   });
 });

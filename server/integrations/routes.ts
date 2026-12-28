@@ -29,12 +29,15 @@ import type { IntegrationProviderId } from './types.ts';
 import { getIntegrationsStore, type IntegrationsStore } from './vault.ts';
 import type { RequestAuthenticator } from '../security/auth.ts';
 
-const STATE_COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: true,
-  sameSite: 'none' as const,
-  path: '/auth/callback',
-};
+function getStateCookieOptions() {
+  const isHttps = getAppUrl().startsWith('https://') || process.env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: (isHttps ? 'none' : 'lax') as 'none' | 'lax',
+    path: '/auth/callback',
+  };
+}
 
 function isWorkspaceAdmin(role: string): boolean {
   return role === 'owner' || role === 'admin';
@@ -172,7 +175,7 @@ export function createIntegrationsRouter(params: {
       );
 
       res.cookie(STATE_COOKIE_NAME, nonce, {
-        ...STATE_COOKIE_OPTIONS,
+        ...getStateCookieOptions(),
         maxAge: 10 * 60 * 1000,
       });
 
@@ -501,7 +504,7 @@ export async function handleOAuthCallback(
   const cookies = parseCookieHeader(req.headers.cookie);
   const cookieNonce = cookies[STATE_COOKIE_NAME];
 
-  res.clearCookie(STATE_COOKIE_NAME, STATE_COOKIE_OPTIONS);
+  res.clearCookie(STATE_COOKIE_NAME, getStateCookieOptions());
 
   let pending: Awaited<ReturnType<typeof consumeOAuthStateRecord>> = null;
   try {

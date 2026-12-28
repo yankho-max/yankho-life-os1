@@ -35,8 +35,10 @@ Confirmed live membership table name: `public.workspace_members` (NOT `public.wo
 9. **`0011_private_schema_and_legacy_registry_hardening.sql`** *(prepared · NOT yet applied to production)*:
    - Revokes unnecessary `PUBLIC` and `anon` execution privileges on `private.is_workspace_member(uuid)`, `private.is_workspace_admin(uuid)`, and `private.handle_new_user()`.
    - Preserves `authenticated` `USAGE` on schema `private` and explicit `authenticated` `EXECUTE` on `private.is_workspace_member(uuid)` and `private.is_workspace_admin(uuid)` so dependent RLS policies continue working unchanged.
-   - Revokes direct `authenticated` execution from `private.handle_new_user()` while preserving its existing `auth.users` trigger.
+   - Pre-flight verifies `private.handle_new_user()` has `p.prosecdef = true` before revoking direct `public`/`anon`/`authenticated` execution while preserving its existing `auth.users` trigger.
    - Enforces least-privilege `SELECT`-only grants for `authenticated` on legacy `public.module_registry` while preserving its authenticated read-only RLS policy.
+   - Rollback SQL: `supabase/rollback/0011_private_schema_and_legacy_registry_hardening.rollback.sql`.
+   - Pre-flight & post-application verification SQL: `supabase/verification/0011_private_schema_and_legacy_registry_verify.sql`.
 
 ## Live Integration Testing
 Live tests remain **pending execution** until run against dedicated test accounts and a dedicated test workspace (`LIVE_SUPABASE_TEST=1`). See `docs/LIVE_TESTING.md` for the safe execution procedure.
