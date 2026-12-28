@@ -1,0 +1,64 @@
+export type AIProviderId = 'gemini' | 'openai' | 'anthropic';
+
+export type AgentRoleId =
+  | 'orchestrator'
+  | 'planner'
+  | 'academics'
+  | 'finance'
+  | 'goals_habits'
+  | 'projects';
+
+export type ToolSensitivity = 'read' | 'write' | 'sensitive';
+
+export interface AIToolDefinition {
+  name: string;
+  description: string;
+  sensitivity: ToolSensitivity;
+  parameters: {
+    type: 'object';
+    properties: Record<string, { type: string; description: string; enum?: string[] }>;
+    required?: string[];
+  };
+}
+
+export interface ProposedToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  sensitivity: ToolSensitivity;
+  requiresConfirmation: boolean;
+  reason: string;
+}
+
+export interface ChatTurnRequest {
+  provider: AIProviderId;
+  agent: AgentRoleId;
+  prompt: string;
+  contextSnapshot: Record<string, unknown>;
+  history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+}
+
+export interface ChatTurnResponse {
+  provider: AIProviderId;
+  model: string;
+  agent: AgentRoleId;
+  text: string;
+  toolCalls: ProposedToolCall[];
+  executedAt: string;
+}
+
+export interface AIProviderAdapter {
+  readonly id: AIProviderId;
+  readonly defaultModel: string;
+  isConfigured(): boolean;
+  runTurn(input: {
+    systemInstruction: string;
+    prompt: string;
+    history: Array<{ role: 'user' | 'assistant'; text: string }>;
+    tools: AIToolDefinition[];
+  }): Promise<{
+    text: string;
+    model: string;
+    rawCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+  }>;
+}

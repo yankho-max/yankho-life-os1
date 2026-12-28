@@ -1,0 +1,6 @@
+{
+  "name": "Yankho Life OS",
+  "description": "Yankho Life OS - Your personal command centre.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

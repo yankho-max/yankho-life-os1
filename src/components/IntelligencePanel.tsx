@@ -1,0 +1,455 @@
+import React, { useState } from 'react';
+import { Check, Send, ShieldAlert, X } from 'lucide-react';
+import {
+  calculateOverallAcademicSummary,
+  currentMonthISO,
+  deriveHabitCompletionRate,
+  todayISO,
+} from '../lib/calculations.ts';
+import { computeNetBalanceMinor, formatMinor, summarizeTransactionsByCurrency } from '../lib/money.ts';
+import { useOS } from '../lib/store.tsx';
+import type { CurrencyCode, Priority } from '../types/os.ts';
+import {
+  dangerBtnClass,
+  inputClass,
+  primaryBtnClass,
+  secondaryBtnClass,
+} from './ModulePrimitives.tsx';
+
+type AIProvider = 'gemini' | 'openai' | 'anthropic';
+type AgentRole = 'orchestrator' | 'planner' | 'academics' | 'finance' | 'goals_habits' | 'projects';
+
+interface ProposedCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  sensitivity: 'read' | 'write' | 'sensitive';
+  requiresConfirmation: boolean;
+  reason: string;
+  resolution?: 'confirmed' | 'cancelled';
+}
+
+interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  provider?: string;
+  model?: string;
+  toolCalls?: ProposedCall[];
+  isError?: boolean;
+}
+
+export function IntelligencePanel({ onClose }: { onClose: () => void }) {
+  const { data, capabilities, upsertItem, deleteItem, logAIExecution } = useOS();
+  const [provider, setProvider] = useState<AIProvider>('gemini');
+  const [agent, setAgent] = useState<AgentRole>('orchestrator');
+  const [prompt, setPrompt] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+
+  const buildSnapshot = () => {
+    const currency = data.settings.defaultCurrency;
+    const month = currentMonthISO();
+    const academic = calculateOverallAcademicSummary(data.courses, data.assessments);
+    const cashflow = summarizeTransactionsByCurrency(data.transactions, currency, month);
+    return {
+      today: todayISO(),
+      currency,
+      tasksOpen: data.tasks.filter((t) => t.status !== 'done').slice(0, 15).map((t) => ({
+        id: t.id,
+        title: t.title,
+        priority: t.priority,
+        category: t.category,
+        dueDate: t.dueDate,
+      })),
+      goalsActive: data.goals.filter((g) => g.status === 'active').slice(0, 10).map((g) => ({
+        id: g.id,
+        title: g.title,
+        progressPercent: g.progressPercent,
+        targetDate: g.targetDate,
+      })),
+      habitRate7Day: deriveHabitCompletionRate(data.habits, data.habitEntries, 7),
+      academics: {
+        summary: academic,
+        courses: data.courses.map((c) => ({ id: c.id, code: c.code, title: c.title, credits: c.credits, currentScore: c.currentScore })),
+        upcomingAssessments: data.assessments.filter((a) => a.status !== 'graded').slice(0, 10),
+      },
+      finance: {
+        netBalanceMinor: computeNetBalanceMinor(data.accounts, data.transactions, currency),
+        monthlyIncomeMinor: cashflow.incomeMinor,
+        monthlyExpenseMinor: cashflow.expenseMinor,
+        recentTransactions: data.transactions.slice(0, 10),
+      },
+      projects: data.projects.slice(0, 10).map((p) => ({
+        id: p.id,
+        name: p.name,
+        status: p.status,
+        progressPercent: p.progressPercent,
+      })),
+    };
+  };
+
+  const runLocalBriefing = () => {
+    const today = todayISO();
+    const currency = data.settings.defaultCurrency;
+    const openTasks = data.tasks.filter((t) => t.status !== 'done');
+    const overdue = openTasks.filter((t) => t.dueDate && t.dueDate < today);
+    const high = openTasks.filter((t) => t.priority === 'high' || t.priority === 'critical');
+    const academic = calculateOverallAcademicSummary(data.courses, data.assessments);
+    const net = computeNetBalanceMinor(data.accounts, data.transactions, currency);
+    const habitRate = deriveHabitCompletionRate(data.habits, data.habitEntries, 7);
+
+    const lines = [
+      `Daily Workspace Briefing (${today})`,
+      `• Tasks: ${openTasks.length} open, ${overdue.length} overdue, ${high.length} high/critical priority.`,
+      `• Habits: ${data.habits.length > 0 ? `${habitRate}% completion over last 7 days.` : 'No habits logged yet.'}`,
+      `• Academics: ${academic.activeCourses} active course(s), GPA ${academic.gpa4 !== null ? academic.gpa4.toFixed(2) : 'ungraded'}.`,
+      `• Finance: Net balance ${formatMinor(net, currency)} across ${data.accounts.length} account(s) and ${data.transactions.length} ledger entries.`,
+      `• Projects: ${data.projects.filter((p) => p.status === 'active').length} active project(s).`,
+    ];
+
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        text: lines.join('\n'),
+        provider: 'local-engine',
+        model: 'deterministic-briefing',
+      },
+    ]);
+  };
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = prompt.trim();
+    if (!trimmed || busy) return;
+
+    const userMsg: ChatMessage = { id: crypto.randomUUID(), role: 'user', text: trimmed };
+    const nextHistory = [...messages, userMsg];
+    setMessages(nextHistory);
+    setPrompt('');
+    setBusy(true);
+
+    try {
+      const response = await fetch('/api/ai/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider,
+          agent,
+          prompt: trimmed,
+          contextSnapshot: buildSnapshot(),
+          history: nextHistory
+            .filter((m) => !m.isError)
+            .slice(-6)
+            .map((m) => ({ role: m.role, text: m.text })),
+        }),
+      });
+
+      const body = (await response.json()) as {
+        text?: string;
+        model?: string;
+        provider?: string;
+        toolCalls?: ProposedCall[];
+        error?: string;
+      };
+
+      if (!response.ok) {
+        const msg = body.error ?? `Request failed (${response.status}).`;
+        logAIExecution({
+          agentRole: agent,
+          provider,
+          model: 'unavailable',
+          promptSummary: trimmed.slice(0, 120),
+          toolNames: [],
+          status: 'error',
+          errorMessage: msg,
+        });
+        setMessages((prev) => [
+          ...prev,
+          { id: crypto.randomUUID(), role: 'assistant', text: msg, isError: true },
+        ]);
+        return;
+      }
+
+      const calls = body.toolCalls ?? [];
+      logAIExecution({
+        agentRole: agent,
+        provider: body.provider ?? provider,
+        model: body.model ?? 'unknown',
+        promptSummary: trimmed.slice(0, 120),
+        toolNames: calls.map((c) => c.name),
+        status: calls.length > 0 ? 'awaiting_confirmation' : 'completed',
+      });
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          text: body.text ?? '',
+          provider: body.provider ?? provider,
+          model: body.model,
+          toolCalls: calls,
+        },
+      ]);
+    } catch (error) {
+      const errText = error instanceof Error ? error.message : 'Network error calling server AI route.';
+      setMessages((prev) => [
+        ...prev,
+        { id: crypto.randomUUID(), role: 'assistant', text: errText, isError: true },
+      ]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const executeProposedTool = (msgId: string, call: ProposedCall) => {
+    const args = call.arguments;
+    if (call.name === 'create_task') {
+      upsertItem('tasks', {
+        title: String(args.title ?? 'Untitled task'),
+        priority: (args.priority as Priority) || 'medium',
+        category: String(args.category ?? 'Personal'),
+        status: 'todo',
+        dueDate: typeof args.dueDate === 'string' ? args.dueDate : null,
+        isDailyPriority: args.priority === 'high' || args.priority === 'critical',
+        notes: 'Created via Yankho Intelligence (confirmed)',
+      });
+    } else if (call.name === 'create_goal') {
+      upsertItem('goals', {
+        title: String(args.title ?? 'New goal'),
+        category: String(args.category ?? 'Personal'),
+        status: 'active',
+        progressPercent: 0,
+        targetDate: typeof args.targetDate === 'string' ? args.targetDate : null,
+        description: 'Created via Yankho Intelligence (confirmed)',
+      });
+    } else if (call.name === 'record_transaction') {
+      const minor = Math.max(1, Math.round(Number(args.amountMinor ?? 0)));
+      upsertItem('transactions', {
+        accountId: data.accounts[0]?.id ?? null,
+        txType: (args.txType as 'income' | 'expense' | 'transfer') || 'expense',
+        category: String(args.category ?? 'General'),
+        description: String(args.description ?? 'AI-proposed entry'),
+        amountMinor: minor,
+        currency: (args.currency as CurrencyCode) || data.settings.defaultCurrency,
+        occurredOn: typeof args.occurredOn === 'string' ? args.occurredOn : todayISO(),
+        notes: 'Confirmed from Yankho Intelligence proposal',
+      });
+    } else if (call.name === 'create_reminder_rule') {
+      upsertItem('automationRules', {
+        name: String(args.name ?? 'Reminder'),
+        triggerEvent: String(args.triggerEvent ?? 'Daily'),
+        actionSummary: String(args.actionSummary ?? 'Check priorities'),
+        isEnabled: true,
+        lastRunAt: null,
+      });
+    } else if (call.name === 'delete_record') {
+      const entityType = String(args.entityType ?? '');
+      const recordId = String(args.recordId ?? '');
+      const map: Record<string, 'tasks' | 'goals' | 'habits' | 'transactions' | 'courses' | 'projects' | 'knowledgeNotes'> = {
+        task: 'tasks',
+        goal: 'goals',
+        habit: 'habits',
+        transaction: 'transactions',
+        course: 'courses',
+        project: 'projects',
+        note: 'knowledgeNotes',
+      };
+      const col = map[entityType];
+      if (col && recordId) {
+        deleteItem(col, recordId, `Confirmed AI deletion (${entityType})`);
+      }
+    }
+
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId
+          ? {
+              ...m,
+              toolCalls: m.toolCalls?.map((tc) =>
+                tc.id === call.id ? { ...tc, resolution: 'confirmed' } : tc
+              ),
+            }
+          : m
+      )
+    );
+  };
+
+  const cancelProposedTool = (msgId: string, callId: string) => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId
+          ? {
+              ...m,
+              toolCalls: m.toolCalls?.map((tc) =>
+                tc.id === callId ? { ...tc, resolution: 'cancelled' } : tc
+              ),
+            }
+          : m
+      )
+    );
+  };
+
+  const selectedReady = capabilities[provider];
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/50">
+      <div className="w-full max-w-lg h-full flex flex-col border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E1525]">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Yankho Intelligence
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Grounded orchestrator · All state changes require confirmation
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Yankho Intelligence"
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 grid grid-cols-2 gap-2.5">
+          <select
+            value={agent}
+            onChange={(e) => setAgent(e.target.value as AgentRole)}
+            className={`${inputClass} text-xs min-h-[36px]`}
+            aria-label="Specialist agent"
+          >
+            <option value="orchestrator">Orchestrator</option>
+            <option value="planner">Daily Planner</option>
+            <option value="academics">Academics Specialist</option>
+            <option value="finance">Finance Specialist</option>
+            <option value="goals_habits">Goals & Habits</option>
+            <option value="projects">Projects Specialist</option>
+          </select>
+          <select
+            value={provider}
+            onChange={(e) => setProvider(e.target.value as AIProvider)}
+            className={`${inputClass} text-xs min-h-[36px]`}
+            aria-label="AI provider"
+          >
+            <option value="gemini">Gemini ({capabilities.gemini ? 'ready' : 'unset'})</option>
+            <option value="openai">OpenAI ({capabilities.openai ? 'ready' : 'unset'})</option>
+            <option value="anthropic">Anthropic ({capabilities.anthropic ? 'ready' : 'unset'})</option>
+          </select>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {messages.length === 0 && (
+            <div className="space-y-4">
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Ask about your stored tasks, courses, GPA, finances, goals, or projects. State-changing tool proposals always wait for your explicit approval before executing.
+              </p>
+              {!selectedReady && (
+                <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                  The {provider} server key is not currently set in Settings → Secrets. You can still run a live local briefing from your workspace records below.
+                </div>
+              )}
+              <button type="button" onClick={runLocalBriefing} className={`${secondaryBtnClass} w-full`}>
+                Generate Local Daily Briefing
+              </button>
+            </div>
+          )}
+
+          {messages.map((msg) => (
+            <div
+              key={msg.id}
+              className={`rounded-xl p-3.5 text-xs leading-relaxed ${
+                msg.role === 'user'
+                  ? 'bg-blue-600 text-white ml-8'
+                  : msg.isError
+                  ? 'border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/20 text-rose-800 dark:text-rose-200 mr-4'
+                  : 'border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#111827] text-slate-800 dark:text-slate-200 mr-4'
+              }`}
+            >
+              {msg.provider && (
+                <div className="mb-1.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  {msg.provider}{msg.model ? ` · ${msg.model}` : ''}
+                </div>
+              )}
+              <div className="whitespace-pre-wrap">{msg.text}</div>
+
+              {msg.toolCalls && msg.toolCalls.length > 0 && (
+                <div className="mt-3 space-y-2">
+                  {msg.toolCalls.map((call) => (
+                    <div
+                      key={call.id}
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-3"
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        <ShieldAlert className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>Proposed tool: {call.name}</span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        {call.reason}
+                      </p>
+                      <pre className="mt-2 p-2 rounded bg-slate-100 dark:bg-slate-950 text-[11px] font-mono overflow-x-auto text-slate-700 dark:text-slate-300">
+                        {JSON.stringify(call.arguments, null, 2)}
+                      </pre>
+                      {call.resolution ? (
+                        <div className="mt-2 flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          <Check className="w-3.5 h-3.5" />
+                          <span>
+                            {call.resolution === 'confirmed'
+                              ? 'Confirmed and saved to workspace.'
+                              : 'Cancelled — no changes made.'}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="mt-2.5 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => executeProposedTool(msg.id, call)}
+                            className={primaryBtnClass}
+                          >
+                            Confirm & Execute
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => cancelProposedTool(msg.id, call.id)}
+                            className={dangerBtnClass}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <form onSubmit={(e) => void handleSend(e)} className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+          <div className="flex gap-2">
+            <input
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              placeholder="Ask Yankho Intelligence..."
+              className={inputClass}
+              aria-label="Prompt for Yankho Intelligence"
+            />
+            <button type="submit" disabled={busy || !prompt.trim()} className={`${primaryBtnClass} disabled:opacity-50`}>
+              <Send className="w-4 h-4" />
+            </button>
+          </div>
+          {messages.length > 0 && (
+            <button type="button" onClick={runLocalBriefing} className="text-xs text-blue-600 dark:text-blue-400 hover:underline cursor-pointer">
+              Run local briefing
+            </button>
+          )}
+        </form>
+      </div>
+    </div>
+  );
+}
