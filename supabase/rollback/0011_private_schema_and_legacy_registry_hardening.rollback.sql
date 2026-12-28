@@ -1,14 +1,20 @@
--- Yankho Life OS — Migration 0011 Exact Rollback SQL
--- Restores the exact pre-migration privileges, ACLs (including PUBLIC OID 0), RLS state, and policies
--- captured in `private._migration_0011_acl_snapshot` by `0011_private_schema_and_legacy_registry_hardening.sql`.
+-- Yankho Life OS — Migration 0011 Snapshot Rollback SQL
+-- Restores equivalent effective privileges (including PUBLIC OID 0 via aclexplode + acldefault),
+-- RLS enabled/forced flags, and policies from `private._migration_0011_acl_snapshot`
+-- created by `0011_private_schema_and_legacy_registry_hardening.sql`.
 --
--- SAFETY GUARANTEE:
---   - Does NOT use broad GRANT statements as substitutes for restoring original permissions.
---   - Aborts immediately if `private._migration_0011_acl_snapshot` is absent or empty so exact
---     pre-migration state is never guessed.
---   - Dynamically revokes non-owner grants via aclexplode and replays ONLY the exact captured
---     per-grantee/per-privilege entries (handling PUBLIC grantee OID 0 and named roles),
---     drops only the policy created by 0011 (if any), restores pre-existing policies if missing,
+-- SCOPE & LIMITATIONS:
+--   - Uses ONLY supported PostgreSQL DDL (REVOKE / GRANT / ALTER TABLE / DROP|CREATE POLICY).
+--     Does NOT modify PostgreSQL system catalogs (pg_proc, pg_namespace, pg_class) directly.
+--   - Restores equivalent effective permissions per grantee/privilege, NOT identical raw catalog
+--     representation: if an object originally had a NULL ACL (e.g. private.handle_new_user()
+--     defaulting to PUBLIC EXECUTE) or non-default grantors, REVOKE/GRANT produces an explicit
+--     aclitem[] with equivalent effective privileges under the executing grantor rather than
+--     resetting raw_acl back to NULL. `raw_acl` and `acl_is_null` in the snapshot are preserved
+--     for audit/inspection only.
+--   - Does NOT use broad static GRANT substitutes; aborts immediately if the snapshot is missing
+--     or empty.
+--   - Drops only the policy created by 0011 (if any), restores pre-existing policies if missing,
 --     and restores exact relrowsecurity / relforcerowsecurity flags on `public.module_registry`.
 
 do $$
@@ -27,14 +33,14 @@ declare
   v_pol_sql text;
 begin
   if to_regclass('private._migration_0011_acl_snapshot') is null then
-    raise exception 'Migration 0011 rollback aborted: private._migration_0011_acl_snapshot does not exist. Cannot restore exact pre-migration ACLs without the pre-migration snapshot.';
+    raise exception 'Migration 0011 rollback aborted: private._migration_0011_acl_snapshot does not exist. Cannot restore equivalent effective pre-migration privileges without the pre-migration snapshot.';
   end if;
 
   if not exists (select 1 from private._migration_0011_acl_snapshot) then
-    raise exception 'Migration 0011 rollback aborted: private._migration_0011_acl_snapshot is empty. Cannot restore exact pre-migration ACLs.';
+    raise exception 'Migration 0011 rollback aborted: private._migration_0011_acl_snapshot is empty. Cannot restore equivalent effective pre-migration privileges.';
   end if;
 
-  -- 1. Restore schema:private exact ACLs
+  -- 1. Restore schema:private equivalent effective ACL privileges
   select * into v_snap
   from private._migration_0011_acl_snapshot
   where object_key = 'schema:private';
@@ -69,7 +75,7 @@ begin
     end loop;
   end if;
 
-  -- 2. Restore private function EXECUTE ACLs exactly from snapshot
+  -- 2. Restore private function EXECUTE equivalent effective privileges from snapshot
   for v_snap in
     select *
     from private._migration_0011_acl_snapshot
@@ -109,7 +115,7 @@ begin
     end loop;
   end loop;
 
-  -- 3. Restore public.module_registry exact ACLs, policies, and RLS state
+  -- 3. Restore public.module_registry equivalent effective privileges, policies, and RLS state
   select * into v_snap
   from private._migration_0011_acl_snapshot
   where object_key = 'table:public.module_registry';

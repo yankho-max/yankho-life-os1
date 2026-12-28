@@ -3,9 +3,11 @@
 -- Prerequisites: Migrations 0001–0010 applied.
 --
 -- Scope:
---   0. Capture an exact, idempotent pre-migration snapshot (ACLs via aclexplode including PUBLIC OID 0,
---      RLS enabled/forced state, and existing policies) into private._migration_0011_acl_snapshot so
---      rollback can restore the original pre-0011 state without broad GRANT substitutes.
+--   0. Capture an idempotent pre-migration snapshot (effective ACL entries via aclexplode + acldefault
+--      including PUBLIC OID 0, audit-only raw_acl/acl_is_null metadata, RLS enabled/forced state,
+--      and existing policies) into private._migration_0011_acl_snapshot so rollback can restore
+--      equivalent effective privileges, RLS state, and policies via supported DDL without
+--      modifying PostgreSQL system catalogs directly.
 --   1. Harden private schema foundation functions (from 0001/0002):
 --        - private.handle_new_user()
 --        - private.is_workspace_member(uuid)
@@ -19,7 +21,7 @@
 --
 -- NOTE: Prepared for review/controlled apply. Do NOT alter existing trigger definitions or RLS policy logic.
 
--- ── 0. Pre-migration exact ACL / RLS / policy snapshot (idempotent: never overwrites original baseline) ──
+-- ── 0. Pre-migration effective ACL / RLS / policy snapshot (idempotent: never overwrites original baseline) ──
 do $$
 declare
   v_fn text;

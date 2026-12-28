@@ -169,6 +169,16 @@ describe('Migration 0011 — Private schema privilege hardening & legacy registr
     expect(verifySql).toMatch(/from pg_policies/i);
   });
 
+  it('documents equivalent effective privilege semantics and never modifies PostgreSQL system catalogs directly', () => {
+    expect(rollbackRaw).toMatch(/equivalent effective privileges/i);
+    expect(rollbackRaw).toMatch(/raw_acl.*acl_is_null/i);
+    expect(rollbackRaw).toMatch(/does NOT modify PostgreSQL system catalogs/i);
+
+    for (const sql of [migrationSql, rollbackSql]) {
+      expect(sql).not.toMatch(/\b(update|delete|insert)\s+(?:from\s+|into\s+)?(?:pg_catalog\.)?(pg_proc|pg_namespace|pg_class|pg_authid|pg_roles)\b/i);
+    }
+  });
+
   it('passes static PostgreSQL SQL pattern validation across all supabase SQL scripts', () => {
     const sqlFiles = collectSqlFiles(SUPABASE_DIR);
     expect(sqlFiles.length).toBeGreaterThanOrEqual(11);
@@ -189,3 +199,264 @@ describe('Migration 0011 — Private schema privilege hardening & legacy registr
     }
   });
 });
+
+describe('Migration 0011 — Pre-migration baseline effective privilege & rollback verification', () => {
+  type ObjKind = 'schema' | 'function' | 'table';
+  interface AclEntry {
+    grantee_oid: number; // 0 = PUBLIC
+    grantee_name: string;
+    privilege_type: string;
+    is_grantable: boolean;
+  }
+  interface PolicyDef {
+    policyname: string;
+    cmd: string;
+    roles: string[];
+  }
+  interface PgObjectState {
+    kind: ObjKind;
+    ownerName: string;
+    ownerOid: number;
+    rawAcl: AclEntry[] | null;
+    rlsEnabled?: boolean;
+    rlsForced?: boolean;
+    policies?: PolicyDef[];
+  }
+
+  const ROLE_OIDS: Record<string, number> = {
+    PUBLIC: 0,
+    postgres: 10,
+    anon: 16385,
+    authenticated: 16386,
+    service_role: 16387,
+  };
+
+  function aclDefault(kind: ObjKind, ownerName: string, ownerOid: number): AclEntry[] {
+    if (kind === 'schema') {
+      return [
+        { grantee_oid: ownerOid, grantee_name: ownerName, privilege_type: 'USAGE', is_grantable: false },
+        { grantee_oid: ownerOid, grantee_name: ownerName, privilege_type: 'CREATE', is_grantable: false },
+      ];
+    }
+    if (kind === 'function') {
+      return [
+        { grantee_oid: 0, grantee_name: 'PUBLIC', privilege_type: 'EXECUTE', is_grantable: false },
+        { grantee_oid: ownerOid, grantee_name: ownerName, privilege_type: 'EXECUTE', is_grantable: false },
+      ];
+    }
+    return ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'].map((priv) => ({
+      grantee_oid: ownerOid,
+      grantee_name: ownerName,
+      privilege_type: priv,
+      is_grantable: false,
+    }));
+  }
+
+  function aclExplode(state: PgObjectState): AclEntry[] {
+    return state.rawAcl ?? aclDefault(state.kind, state.ownerName, state.ownerOid);
+  }
+
+  function hasEffectivePrivilege(state: PgObjectState, role: 'PUBLIC' | 'anon' | 'authenticated' | 'service_role', priv: string): boolean {
+    const entries = aclExplode(state);
+    if (role === 'PUBLIC') {
+      return entries.some((e) => e.grantee_oid === 0 && e.privilege_type === priv);
+    }
+    // PostgreSQL roles inherit PUBLIC grants in addition to direct grants
+    return entries.some(
+      (e) => (e.grantee_oid === 0 || e.grantee_name === role) && e.privilege_type === priv
+    );
+  }
+
+  function revokePrivileges(state: PgObjectState, roles: string[], privs?: string[]): void {
+    const base = [...aclExplode(state)];
+    const targetPrivs = privs ? new Set(privs) : null;
+    const roleSet = new Set(roles);
+    state.rawAcl = base.filter(
+      (e) => !(roleSet.has(e.grantee_name) && (targetPrivs === null || targetPrivs.has(e.privilege_type)))
+    );
+  }
+
+  function grantPrivileges(state: PgObjectState, roles: string[], privs: string[], grantable = false): void {
+    const current = [...aclExplode(state)];
+    for (const role of roles) {
+      const oid = ROLE_OIDS[role];
+      for (const priv of privs) {
+        if (!current.some((e) => e.grantee_name === role && e.privilege_type === priv)) {
+          current.push({
+            grantee_oid: oid,
+            grantee_name: role,
+            privilege_type: priv,
+            is_grantable: grantable,
+          });
+        }
+      }
+    }
+    state.rawAcl = current;
+  }
+
+  function captureSnapshot(state: PgObjectState) {
+    return {
+      acl_is_null: state.rawAcl === null,
+      acl_entries: aclExplode(state).filter((e) => e.grantee_oid !== state.ownerOid),
+      rls_enabled: state.rlsEnabled ?? null,
+      rls_forced: state.rlsForced ?? null,
+      policies: [...(state.policies ?? [])],
+      created_policy_name: null as string | null,
+    };
+  }
+
+  function applySnapshotRollback(state: PgObjectState, snap: ReturnType<typeof captureSnapshot>): void {
+    // 1. Revoke all non-owner grants (PUBLIC + all non-owner grantees)
+    const nonOwnerRoles = Array.from(
+      new Set(['PUBLIC', ...aclExplode(state).filter((e) => e.grantee_oid !== state.ownerOid).map((e) => e.grantee_name)])
+    );
+    revokePrivileges(state, nonOwnerRoles);
+
+    // 2. Replay captured acl_entries via supported GRANT DDL (producing explicit non-NULL rawAcl)
+    for (const entry of snap.acl_entries) {
+      grantPrivileges(state, [entry.grantee_name], [entry.privilege_type], entry.is_grantable);
+    }
+
+    // 3. Restore policies & RLS flags on tables
+    if (state.kind === 'table') {
+      if (snap.created_policy_name) {
+        state.policies = (state.policies ?? []).filter((p) => p.policyname !== snap.created_policy_name);
+      }
+      for (const orig of snap.policies) {
+        if (!(state.policies ?? []).some((p) => p.policyname === orig.policyname)) {
+          state.policies = [...(state.policies ?? []), orig];
+        }
+      }
+      state.rlsEnabled = Boolean(snap.rls_enabled);
+      state.rlsForced = Boolean(snap.rls_forced);
+    }
+  }
+
+  it('restores equivalent effective EXECUTE permissions for private.handle_new_user() starting from NULL ACL', () => {
+    const handleNewUser: PgObjectState = {
+      kind: 'function',
+      ownerName: 'postgres',
+      ownerOid: ROLE_OIDS.postgres,
+      rawAcl: null, // Original PostgreSQL default NULL proacl (PUBLIC has EXECUTE)
+    };
+
+    const preEffective = {
+      PUBLIC: hasEffectivePrivilege(handleNewUser, 'PUBLIC', 'EXECUTE'),
+      anon: hasEffectivePrivilege(handleNewUser, 'anon', 'EXECUTE'),
+      authenticated: hasEffectivePrivilege(handleNewUser, 'authenticated', 'EXECUTE'),
+      service_role: hasEffectivePrivilege(handleNewUser, 'service_role', 'EXECUTE'),
+    };
+    expect(preEffective).toEqual({ PUBLIC: true, anon: true, authenticated: true, service_role: true });
+
+    const snap = captureSnapshot(handleNewUser);
+    expect(snap.acl_is_null).toBe(true);
+    expect(snap.acl_entries).toEqual([
+      { grantee_oid: 0, grantee_name: 'PUBLIC', privilege_type: 'EXECUTE', is_grantable: false },
+    ]);
+
+    // Apply 0011: revoke all on function private.handle_new_user() from public, anon, authenticated
+    revokePrivileges(handleNewUser, ['PUBLIC', 'anon', 'authenticated']);
+    expect(hasEffectivePrivilege(handleNewUser, 'PUBLIC', 'EXECUTE')).toBe(false);
+    expect(hasEffectivePrivilege(handleNewUser, 'anon', 'EXECUTE')).toBe(false);
+    expect(hasEffectivePrivilege(handleNewUser, 'authenticated', 'EXECUTE')).toBe(false);
+
+    // Apply rollback: restores equivalent effective permissions (rawAcl is now explicit non-null, not catalog-edited NULL)
+    applySnapshotRollback(handleNewUser, snap);
+    expect(handleNewUser.rawAcl).not.toBeNull();
+    expect({
+      PUBLIC: hasEffectivePrivilege(handleNewUser, 'PUBLIC', 'EXECUTE'),
+      anon: hasEffectivePrivilege(handleNewUser, 'anon', 'EXECUTE'),
+      authenticated: hasEffectivePrivilege(handleNewUser, 'authenticated', 'EXECUTE'),
+      service_role: hasEffectivePrivilege(handleNewUser, 'service_role', 'EXECUTE'),
+    }).toEqual(preEffective);
+  });
+
+  it('restores equivalent effective privileges for private schema, workspace helpers, and public.module_registry RLS/policies', () => {
+    const privateSchema: PgObjectState = {
+      kind: 'schema',
+      ownerName: 'postgres',
+      ownerOid: ROLE_OIDS.postgres,
+      rawAcl: [
+        { grantee_oid: ROLE_OIDS.postgres, grantee_name: 'postgres', privilege_type: 'USAGE', is_grantable: false },
+        { grantee_oid: ROLE_OIDS.anon, grantee_name: 'anon', privilege_type: 'USAGE', is_grantable: false },
+        { grantee_oid: ROLE_OIDS.authenticated, grantee_name: 'authenticated', privilege_type: 'USAGE', is_grantable: false },
+      ],
+    };
+
+    const isMemberFn: PgObjectState = {
+      kind: 'function',
+      ownerName: 'postgres',
+      ownerOid: ROLE_OIDS.postgres,
+      rawAcl: null, // Default NULL proacl
+    };
+
+    const legacyRegistry: PgObjectState = {
+      kind: 'table',
+      ownerName: 'postgres',
+      ownerOid: ROLE_OIDS.postgres,
+      rawAcl: [
+        { grantee_oid: ROLE_OIDS.anon, grantee_name: 'anon', privilege_type: 'SELECT', is_grantable: false },
+        { grantee_oid: ROLE_OIDS.authenticated, grantee_name: 'authenticated', privilege_type: 'SELECT', is_grantable: false },
+        { grantee_oid: ROLE_OIDS.authenticated, grantee_name: 'authenticated', privilege_type: 'INSERT', is_grantable: false },
+      ],
+      rlsEnabled: false,
+      rlsForced: false,
+      policies: [],
+    };
+
+    const schemaSnap = captureSnapshot(privateSchema);
+    const fnSnap = captureSnapshot(isMemberFn);
+    const tableSnap = captureSnapshot(legacyRegistry);
+
+    // Apply 0011 hardening
+    revokePrivileges(privateSchema, ['PUBLIC', 'anon']);
+    grantPrivileges(privateSchema, ['authenticated', 'service_role'], ['USAGE']);
+    revokePrivileges(isMemberFn, ['PUBLIC', 'anon']);
+    grantPrivileges(isMemberFn, ['authenticated', 'service_role'], ['EXECUTE']);
+
+    revokePrivileges(legacyRegistry, ['PUBLIC', 'anon']);
+    revokePrivileges(legacyRegistry, ['authenticated'], ['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']);
+    grantPrivileges(legacyRegistry, ['authenticated'], ['SELECT']);
+    grantPrivileges(legacyRegistry, ['service_role'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE']);
+    legacyRegistry.rlsEnabled = true;
+    legacyRegistry.policies = [
+      ...(legacyRegistry.policies ?? []),
+      { policyname: 'legacy_module_registry_read_authenticated', cmd: 'SELECT', roles: ['authenticated'] },
+    ];
+    tableSnap.created_policy_name = 'legacy_module_registry_read_authenticated';
+
+    // Confirm 0011 hardened state
+    expect(hasEffectivePrivilege(privateSchema, 'anon', 'USAGE')).toBe(false);
+    expect(hasEffectivePrivilege(privateSchema, 'authenticated', 'USAGE')).toBe(true);
+    expect(hasEffectivePrivilege(privateSchema, 'service_role', 'USAGE')).toBe(true);
+    expect(hasEffectivePrivilege(legacyRegistry, 'anon', 'SELECT')).toBe(false);
+    expect(hasEffectivePrivilege(legacyRegistry, 'authenticated', 'INSERT')).toBe(false);
+    expect(hasEffectivePrivilege(legacyRegistry, 'authenticated', 'SELECT')).toBe(true);
+
+    // Rollback
+    applySnapshotRollback(privateSchema, schemaSnap);
+    applySnapshotRollback(isMemberFn, fnSnap);
+    applySnapshotRollback(legacyRegistry, tableSnap);
+
+    // Verify exact pre-migration effective privileges restored (no privilege escalation, no missing grants)
+    expect(hasEffectivePrivilege(privateSchema, 'PUBLIC', 'USAGE')).toBe(false);
+    expect(hasEffectivePrivilege(privateSchema, 'anon', 'USAGE')).toBe(true);
+    expect(hasEffectivePrivilege(privateSchema, 'authenticated', 'USAGE')).toBe(true);
+    expect(hasEffectivePrivilege(privateSchema, 'service_role', 'USAGE')).toBe(false);
+
+    expect(hasEffectivePrivilege(isMemberFn, 'PUBLIC', 'EXECUTE')).toBe(true);
+    expect(hasEffectivePrivilege(isMemberFn, 'anon', 'EXECUTE')).toBe(true);
+    expect(hasEffectivePrivilege(isMemberFn, 'authenticated', 'EXECUTE')).toBe(true);
+
+    expect(hasEffectivePrivilege(legacyRegistry, 'anon', 'SELECT')).toBe(true);
+    expect(hasEffectivePrivilege(legacyRegistry, 'anon', 'INSERT')).toBe(false);
+    expect(hasEffectivePrivilege(legacyRegistry, 'authenticated', 'SELECT')).toBe(true);
+    expect(hasEffectivePrivilege(legacyRegistry, 'authenticated', 'INSERT')).toBe(true);
+    expect(hasEffectivePrivilege(legacyRegistry, 'authenticated', 'DELETE')).toBe(false);
+    expect(hasEffectivePrivilege(legacyRegistry, 'service_role', 'SELECT')).toBe(false);
+    expect(legacyRegistry.rlsEnabled).toBe(false);
+    expect(legacyRegistry.rlsForced).toBe(false);
+    expect(legacyRegistry.policies).toEqual([]);
+  });
+});
+

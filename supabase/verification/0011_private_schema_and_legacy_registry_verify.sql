@@ -1,6 +1,7 @@
 -- Yankho Life OS — Migration 0011 Pre-Flight, Post-Application & Post-Rollback Verification Queries
 -- Run PRE-FLIGHT checks BEFORE applying 0011, and run POST-APPLICATION (or POST-ROLLBACK) checks immediately afterward.
 -- Note: PostgreSQL does NOT have a role named 'public'; PUBLIC ACL entries have grantee OID 0 in aclexplode().
+-- Rollback restores equivalent effective privileges (verified via aclexplode + has_*_privilege), not raw NULL vs explicit ACL bytes.
 
 -- 1. Inspect `private` schema owner, raw ACL (`nspacl`), PUBLIC (`grantee = 0`) USAGE via aclexplode,
 --    and role-specific USAGE privileges for anon, authenticated, and service_role
