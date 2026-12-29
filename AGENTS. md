@@ -17,6 +17,7 @@ Do not treat this project as a prototype or rebuild it unnecessarily. Preserve w
 
 The repository currently uses:
 
+
 - React 19
 - TypeScript
 - Vite 8
