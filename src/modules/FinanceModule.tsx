@@ -8,6 +8,7 @@ import {
   summarizeTransactionsByCurrency,
   SUPPORTED_CURRENCIES,
 } from '../lib/money.ts';
+import { computeBudgetProgress } from '../lib/workspaceFeatures.ts';
 import { useOS, type FinanceTransaction } from '../lib/store.tsx';
 import type { CurrencyCode } from '../types/os.ts';
 import {
@@ -40,6 +41,13 @@ export function FinanceModule() {
   const [accName, setAccName] = useState('');
   const [accBalance, setAccBalance] = useState('0');
   const [accType, setAccType] = useState<'checking' | 'savings' | 'cash' | 'mobile_money' | 'investment' | 'credit'>('checking');
+
+  const [budgetMonth, setBudgetMonth] = useState(month);
+  const [budgetCategory, setBudgetCategory] = useState('Food');
+  const [budgetLimit, setBudgetLimit] = useState('');
+  const [budgetCurrency, setBudgetCurrency] = useState<CurrencyCode>(currency);
+
+  const budgetItems = computeBudgetProgress(data.budgets, data.transactions, budgetMonth);
 
   const netBalance = computeNetBalanceMinor(data.accounts, data.transactions, currency);
   const monthly = summarizeTransactionsByCurrency(data.transactions, currency, month);
@@ -77,6 +85,27 @@ export function FinanceModule() {
     });
     setAccName('');
     setAccBalance('0');
+  };
+
+  const handleSaveBudget = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedCategory = budgetCategory.trim();
+    const limitMinor = parseMajorToMinor(budgetLimit, budgetCurrency);
+    if (!trimmedCategory || limitMinor <= 0) return;
+
+    const existing = data.budgets.find(
+      (b) =>
+        b.periodMonth === budgetMonth &&
+        b.category.trim().toLowerCase() === trimmedCategory.toLowerCase()
+    );
+    upsertItem('budgets', {
+      ...(existing ? { id: existing.id } : {}),
+      category: trimmedCategory,
+      periodMonth: budgetMonth,
+      limitMinor,
+      currency: budgetCurrency,
+    });
+    setBudgetLimit('');
   };
 
   const handleExportCSV = () => {
@@ -290,6 +319,140 @@ export function FinanceModule() {
           )}
         </Panel>
       </div>
+
+      <Panel
+        title="Monthly Budgets"
+        subtitle="Set spending limits per category and compare live recorded expenses against each cap."
+        className="mb-6"
+        action={
+          <input
+            type="month"
+            value={budgetMonth}
+            onChange={(e) => setBudgetMonth(e.target.value || month)}
+            aria-label="Budget month"
+            className={`${inputClass} w-40 min-h-[34px] py-1 text-xs font-mono`}
+          />
+        }
+      >
+        <form onSubmit={handleSaveBudget} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 mb-5 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <div className="sm:col-span-4">
+            <label className={labelClass} htmlFor="budget-cat">Category</label>
+            <input
+              id="budget-cat"
+              required
+              value={budgetCategory}
+              onChange={(e) => setBudgetCategory(e.target.value)}
+              placeholder="Food, Transport, Tuition"
+              className={inputClass}
+            />
+          </div>
+          <div className="sm:col-span-4">
+            <label className={labelClass} htmlFor="budget-limit">Monthly Limit ({budgetCurrency})</label>
+            <input
+              id="budget-limit"
+              type="number"
+              step="0.01"
+              min="0.01"
+              required
+              value={budgetLimit}
+              onChange={(e) => setBudgetLimit(e.target.value)}
+              placeholder="0.00"
+              className={`${inputClass} font-mono tabular-nums`}
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label className={labelClass} htmlFor="budget-cur">Currency</label>
+            <select
+              id="budget-cur"
+              value={budgetCurrency}
+              onChange={(e) => setBudgetCurrency(e.target.value as CurrencyCode)}
+              className={inputClass}
+            >
+              {SUPPORTED_CURRENCIES.map((c) => (
+                <option key={c} value={c}>{c}</option>
+              ))}
+            </select>
+          </div>
+          <div className="sm:col-span-2 flex items-end">
+            <button type="submit" className={`${primaryBtnClass} w-full`}>
+              <Plus className="w-4 h-4" />
+              <span>Save Budget</span>
+            </button>
+          </div>
+        </form>
+
+        {budgetItems.length === 0 ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            No category budgets defined for {budgetMonth}. Add one above to monitor spending limits.
+          </p>
+        ) : (
+          <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+            {budgetItems.map((item) => {
+              const barColor =
+                item.status === 'over_budget'
+                  ? 'bg-rose-600'
+                  : item.status === 'near_limit'
+                  ? 'bg-amber-500'
+                  : 'bg-emerald-600';
+              const statusText =
+                item.status === 'over_budget'
+                  ? 'Over budget'
+                  : item.status === 'near_limit'
+                  ? 'Near limit'
+                  : 'On track';
+              return (
+                <li key={item.budget.id} className="py-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {item.budget.category}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded font-mono text-[10px] ${
+                          item.status === 'over_budget'
+                            ? 'bg-rose-100 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300'
+                            : item.status === 'near_limit'
+                            ? 'bg-amber-100 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+                            : 'bg-emerald-100 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                        }`}
+                      >
+                        {statusText}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3 font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                      <span>
+                        {formatMinor(item.spentMinor, item.budget.currency)} /{' '}
+                        {formatMinor(item.budget.limitMinor, item.budget.currency)} ({item.percentUsed}%)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          deleteItem('budgets', item.budget.id, `${item.budget.category} (${item.budget.periodMonth})`)
+                        }
+                        className={dangerBtnClass}
+                        aria-label={`Delete budget ${item.budget.category}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${barColor}`}
+                      style={{ width: `${Math.min(100, item.percentUsed)}%` }}
+                    />
+                  </div>
+                  <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {item.remainingMinor >= 0
+                      ? `${formatMinor(item.remainingMinor, item.budget.currency)} remaining`
+                      : `${formatMinor(Math.abs(item.remainingMinor), item.budget.currency)} over limit`}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </Panel>
 
       <Panel
         title="Transaction Ledger"

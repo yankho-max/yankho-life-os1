@@ -22,6 +22,7 @@ import {
   type SyncCollectionKey,
 } from './supabaseSync.ts';
 import { createQueueItem, enqueueDeduplicated } from './sync.ts';
+import { mergeWorkspaceBackup, parseAndVerifyBackupEnvelope } from './workspaceFeatures.ts';
 import {
   addInterruptionToRecord,
   advancePomodoroPhase,
@@ -103,6 +104,15 @@ interface OSContextValue {
   loadSampleData: () => void;
   clearAllData: () => Promise<void>;
   importWorkspaceJSON: (json: string) => { ok: boolean; error?: string };
+  importWorkspaceBackup: (
+    json: string,
+    mode?: 'merge' | 'replace'
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    verifiedChecksum?: boolean;
+    stats?: { added: number; updated: number };
+  }>;
   resolveConflict: (conflictId: string, choice: 'local' | 'remote') => void;
   retrySyncQueue: () => Promise<void>;
   pullCloudWorkspace: () => Promise<void>;
@@ -1003,21 +1013,49 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
 
   const importWorkspaceJSON = useCallback((json: string) => {
     try {
-      const parsed = JSON.parse(json) as Partial<WorkspaceData>;
-      if (!parsed || typeof parsed !== 'object' || !parsed.settings) {
+      const parsed = JSON.parse(json) as Partial<WorkspaceData> & {
+        format?: string;
+        data?: Partial<WorkspaceData>;
+      };
+      const inner =
+        parsed?.format === 'yankho-life-os-backup' && parsed.data ? parsed.data : parsed;
+      if (!inner || typeof inner !== 'object' || !inner.settings) {
         return { ok: false, error: 'Invalid backup format: missing settings object.' };
       }
-      const empty = createEmptyWorkspaceData();
-      setData({
-        ...empty,
-        ...parsed,
-        settings: { ...empty.settings, ...parsed.settings },
-      });
+      const { next } = mergeWorkspaceBackup(dataRef.current, inner, 'replace');
+      setData(next);
       return { ok: true };
     } catch {
       return { ok: false, error: 'Could not parse JSON backup file.' };
     }
   }, []);
+
+  const importWorkspaceBackup = useCallback(
+    async (json: string, mode: 'merge' | 'replace' = 'merge') => {
+      const verified = await parseAndVerifyBackupEnvelope(json);
+      if (!verified.ok) {
+        return { ok: false, error: verified.error };
+      }
+      const { next, stats } = mergeWorkspaceBackup(dataRef.current, verified.data, mode);
+      setData({
+        ...next,
+        auditEvents: appendAudit(
+          next.auditEvents,
+          'settings',
+          'workspace_backup',
+          next.settings.workspaceId,
+          `Imported workspace backup (${mode} mode: +${stats.added} added, ${stats.updated} updated${verified.verifiedChecksum ? ', SHA-256 verified' : ''}).`,
+          next.settings
+        ),
+      });
+      return {
+        ok: true,
+        verifiedChecksum: verified.verifiedChecksum,
+        stats,
+      };
+    },
+    [appendAudit]
+  );
 
   const resolveConflict = useCallback(
     (conflictId: string, choice: 'local' | 'remote') => {
@@ -1278,6 +1316,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       loadSampleData,
       clearAllData,
       importWorkspaceJSON,
+      importWorkspaceBackup,
       resolveConflict,
       retrySyncQueue,
       pullCloudWorkspace,
@@ -1321,6 +1360,7 @@ export function OSProvider({ children }: { children: React.ReactNode }) {
       loadSampleData,
       clearAllData,
       importWorkspaceJSON,
+      importWorkspaceBackup,
       resolveConflict,
       retrySyncQueue,
       pullCloudWorkspace,

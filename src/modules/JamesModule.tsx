@@ -255,6 +255,49 @@ export function JamesModule({
     }
   };
 
+  const handleRunBriefingNow = async () => {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const openTasks = data.tasks.filter((t) => t.status !== 'done').length;
+      const activeGoals = data.goals.filter((g) => g.status === 'active').length;
+      const activeProjects = data.projects.filter((p) => p.status === 'active' || p.status === 'planning').length;
+      const upcomingAssessments = data.assessments.filter((a) => a.status !== 'graded' && a.status !== 'submitted').length;
+      const res = await authedFetch('/api/jobs/briefings/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspaceId,
+          force: true,
+          snapshot: { openTasks, activeGoals, activeProjects, upcomingAssessments },
+        }),
+      });
+      const result = res.result as {
+        generated?: boolean;
+        aiGenerated?: boolean;
+        aiErrorCode?: string | null;
+        aiError?: string | null;
+        skippedReason?: string;
+      } | undefined;
+      if (result?.generated && result.aiGenerated) {
+        setNotice('Live Gemini daily briefing generated and logged in Runs & Decisions.');
+      } else if (result?.generated && !result.aiGenerated) {
+        setError(
+          `AI briefing unavailable (${result.aiErrorCode ?? 'missing_key'}): ${
+            result.aiError ?? 'GEMINI_API_KEY is not set on the server.'
+          } Logged workspace record counts only (not AI-generated).`
+        );
+      } else {
+        setNotice(result?.skippedReason || 'Briefing check finished.');
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to generate daily briefing.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleAddMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newMemTitle.trim() || !newMemContent.trim()) return;
@@ -507,9 +550,19 @@ export function JamesModule({
                       className={`${inputClass} w-28`}
                     />
                   </div>
-                  <button type="submit" disabled={busy} className={primaryBtnClass}>
-                    Save Identity Settings
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button type="submit" disabled={busy} className={primaryBtnClass}>
+                      Save Identity Settings
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleRunBriefingNow()}
+                      className={secondaryBtnClass}
+                    >
+                      Run Briefing Now
+                    </button>
+                  </div>
                 </form>
               </Panel>
 

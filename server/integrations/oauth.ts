@@ -172,30 +172,79 @@ export function resetOAuthStateStoreForTests(): void {
   cachedOAuthStateStore = null;
 }
 
-export function getAppUrl(): string {
-  const raw = (
-    process.env.APP_URL ||
-    process.env.URL ||
-    process.env.DEPLOY_PRIME_URL ||
-    'http://localhost:3000'
-  ).trim();
-  return raw.replace(/\/+$/, '');
-}
-
-export function getExpectedOrigin(): string {
+function parseValidOrigin(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed === 'MY_APP_URL') return null;
   try {
-    return new URL(getAppUrl()).origin;
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
   } catch {
-    return 'http://localhost:3000';
+    return null;
   }
 }
 
-export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
-  return Boolean(originHeader && originHeader === getExpectedOrigin());
+export function getAppUrl(): string {
+  const candidates = [
+    process.env.APP_URL,
+    // Restrict Netlify fallback URLs to explicit Netlify runtime environments
+    ...(process.env.NETLIFY === 'true' ? [process.env.URL, process.env.DEPLOY_PRIME_URL] : []),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const trimmed = candidate.trim().replace(/\/+$/, '');
+    if (trimmed && trimmed !== 'MY_APP_URL') return trimmed;
+  }
+  return 'http://localhost:3000';
 }
 
-export function getOAuthRedirectUri(): string {
-  return `${getAppUrl()}/auth/callback`;
+export function getExpectedOrigin(): string {
+  return parseValidOrigin(getAppUrl()) ?? 'http://localhost:3000';
+}
+
+export function getAllowedOrigins(): string[] {
+  const set = new Set<string>([getExpectedOrigin()]);
+  const extraRaw = (process.env.ALLOWED_APP_ORIGINS || '').trim();
+  if (extraRaw) {
+    for (const part of extraRaw.split(',')) {
+      const origin = parseValidOrigin(part);
+      if (origin) set.add(origin);
+    }
+  }
+  return Array.from(set);
+}
+
+export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
+  if (!originHeader) return false;
+  const normalized = parseValidOrigin(originHeader);
+  if (!normalized) return false;
+  return getAllowedOrigins().includes(normalized);
+}
+
+export function resolveRequestOrigin(params: {
+  originHeader?: string;
+  protocol?: string;
+  host?: string;
+}): string {
+  if (params.originHeader && isAllowedRequestOrigin(params.originHeader)) {
+    return parseValidOrigin(params.originHeader) ?? getExpectedOrigin();
+  }
+  if (params.host) {
+    const proto = params.protocol === 'https' || params.protocol === 'http' ? params.protocol : 'https';
+    const candidate = `${proto}://${params.host}`;
+    if (isAllowedRequestOrigin(candidate)) {
+      return parseValidOrigin(candidate) ?? getExpectedOrigin();
+    }
+  }
+  return getExpectedOrigin();
+}
+
+export function getOAuthRedirectUri(originOverride?: string): string {
+  const base =
+    originOverride && isAllowedRequestOrigin(originOverride)
+      ? parseValidOrigin(originOverride) ?? getExpectedOrigin()
+      : getExpectedOrigin();
+  return `${base}/auth/callback`;
 }
 
 export function sha256Hex(value: string): string {

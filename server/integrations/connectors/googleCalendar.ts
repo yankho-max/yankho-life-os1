@@ -21,6 +21,7 @@ export function buildGoogleCalendarAuthUrl(params: {
   state: string;
   codeChallenge: string;
   includeWriteScope: boolean;
+  redirectUri?: string;
 }): string {
   const { clientId } = getGoogleCredentials();
   const def = getProviderDefinition('google_calendar')!;
@@ -34,7 +35,7 @@ export function buildGoogleCalendarAuthUrl(params: {
 
   const query = new URLSearchParams({
     client_id: clientId,
-    redirect_uri: getOAuthRedirectUri(),
+    redirect_uri: params.redirectUri || getOAuthRedirectUri(),
     response_type: 'code',
     scope: scopes.join(' '),
     access_type: 'offline',
@@ -50,6 +51,7 @@ export function buildGoogleCalendarAuthUrl(params: {
 export async function exchangeGoogleCalendarCode(params: {
   code: string;
   codeVerifier: string;
+  redirectUri?: string;
 }): Promise<{ tokens: OAuthTokenSet; accountId: string | null; accountLabel: string | null }> {
   const { clientId, clientSecret } = getGoogleCredentials();
   const resp = await fetch(GOOGLE_TOKEN_URL, {
@@ -61,7 +63,7 @@ export async function exchangeGoogleCalendarCode(params: {
       client_secret: clientSecret,
       code: params.code,
       code_verifier: params.codeVerifier,
-      redirect_uri: getOAuthRedirectUri(),
+      redirect_uri: params.redirectUri || getOAuthRedirectUri(),
     }),
   });
 

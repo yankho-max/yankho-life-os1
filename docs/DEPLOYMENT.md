@@ -3,41 +3,45 @@
 ## Environment Variables
 Copy `.env.example` and configure securely (never commit real secrets):
 - **Browser-safe (`VITE_*`, baked into `dist/` at Vite build time)**:
-  - `VITE_SUPABASE_URL`
+  - `VITE_SUPABASE_URL` (`https://zkqyiqnhigzpfaozygvj.supabase.co`)
   - `VITE_SUPABASE_PUBLISHABLE_KEY` (preferred; legacy `VITE_SUPABASE_ANON_KEY` is also supported as fallback)
 - **Server-only Supabase**:
   - `SUPABASE_URL`
   - `SUPABASE_PUBLISHABLE_KEY` (or legacy `SUPABASE_ANON_KEY`)
-  - `SUPABASE_SERVICE_ROLE_KEY` (required when `NODE_ENV=production` for James, Integrations vault, OAuth states, and persistent confirmations)
-- **Server-only Security & OAuth**:
+  - `SUPABASE_SERVICE_ROLE_KEY` (required when `NODE_ENV=production` for James, Integrations vault, OAuth states, workspace member lookup, and persistent confirmations)
+- **Server-only Security, Origins & OAuth**:
   - `CREDENTIAL_ENCRYPTION_KEY` (minimum 32 chars / 64-hex AES-256-GCM key; required in production)
   - `SESSION_SECRET` (minimum 16 chars HMAC secret; required in production)
   - `GOOGLE_OAUTH_CLIENT_ID` & `GOOGLE_OAUTH_CLIENT_SECRET` (when enabling Google Calendar OAuth)
-  - `APP_URL` (public base URL used for `/auth/callback` redirect URI and Origin validation; on Netlify falls back to `URL` / `DEPLOY_PRIME_URL`)
+  - `APP_URL` (primary public HTTPS origin, e.g. your Cloud Run URL; on Netlify falls back to `URL` / `DEPLOY_PRIME_URL`)
+  - `ALLOWED_APP_ORIGINS` (comma-separated allowlisted origins for multi-origin Cloud Run + Netlify + custom domain OAuth flows)
 - **Server-only AI Providers**:
-  - `GEMINI_API_KEY` (optional `GEMINI_MODEL`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`)
+  - `GEMINI_API_KEY` (primary; optional `GEMINI_MODEL` defaulting to `gemini-helium` and `GEMINI_API_VERSION` defaulting to `v1beta`)
+  - Optional secondary providers: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`
+- **Background Jobs & Web Push (Optional)**:
+  - `JOB_SCHEDULER_SECRET` (minimum 16 chars Bearer secret for Cloud Scheduler invoking `POST /api/jobs/run`)
+  - `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` (required for `/api/push/subscribe` Web Push registration)
 
-## Production Runtime Architecture & Hosting Audit
+## Production Runtime Architecture
 Yankho Life OS uses a **Vite 8 React SPA + Express 4 (`server/app.ts` / `server.ts`)** full-stack architecture:
-- **`dist/` (Vite + Workbox PWA)**: Static frontend assets, service worker (`dist/sw.js`), and web manifest.
-- **`server/app.ts` + `server.ts` (Express 4 backend)**: Serves `/api/health`, `/api/config/public`, `/api/ai/*`, `/api/james/*`, `/api/integrations/*`, `/auth/callback`, and static `dist/` when `NODE_ENV=production`.
-- **`netlify/functions/api.ts` + `netlify.toml`**: Bridges Express `createApiApp()` to Netlify Functions via `serverless-http` (`node_bundler = "esbuild"`) and force-redirects `/api/*` and `/auth/callback` before the SPA `/* -> /index.html` fallback.
+- **`dist/` (Vite + Workbox PWA)**: Static frontend assets, service worker (`dist/sw.js`), and `manifest.webmanifest`.
+- **`server/app.ts` + `server.ts` (Express 4 backend)**: Serves:
+  - `/api/health` (liveness probe & sanitized AI/Supabase configuration booleans)
+  - `/api/ready` (production readiness probe — returns `503` in `NODE_ENV=production` if required secrets are missing)
+  - `/api/config/public` (public capability summary; never exposes raw keys)
+  - `/api/ai/*`, `/api/james/*`, `/api/integrations/*`, `/auth/callback`, `/api/workspace/*`, `/api/jobs/*`, `/api/push/*`
+  - Static `dist/` with explicit `Cache-Control` headers (`no-cache, no-store, must-revalidate` for `index.html`, `sw.js`, `manifest.webmanifest`; `immutable` for `/assets/*`) and `SIGTERM`/`SIGINT` graceful shutdown.
+- **`netlify/functions/api.ts` + `netlify.toml`**: Bridges `createApiApp()` to Netlify Functions via `serverless-http`.
 
-### Netlify Production Checklist
-1. Configure browser build variables in Netlify (`VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`) and trigger a clean build (**Clear cache and deploy site**) so Vite injects them into `dist/`.
-2. Configure server runtime variables in Netlify (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SESSION_SECRET`, `CREDENTIAL_ENCRYPTION_KEY`, `GEMINI_API_KEY`, plus optional `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_OAUTH_*`).
-3. Alternatively, run `NODE_ENV=production npm start` (`node server.ts` on **Node v22+**) on any Node host (Cloud Run, Railway, Fly.io, Render).
+## Google Cloud Run Container Build & Startup
+- **`Dockerfile`**: Multi-stage `node:22-slim` image:
+  1. **Builder stage**: Accepts `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, and `VITE_SUPABASE_ANON_KEY` as Docker `--build-arg`s during `npm run build` so Vite embeds browser-safe public settings into `dist/`.
+  2. **Runner stage**: Installs runtime `dependencies` only (`npm ci --omit=dev --ignore-scripts`), copies `dist/`, `server.ts`, `server/`, `package.json`, drops privileges to `USER node`, listens on `PORT` (`8080` default), and health-checks `/api/health`.
+- **Single-instance vs multi-instance**: Default rate limiting (`RATE_LIMIT_STORE=memory`) and ephemeral push subscription registry operate per Cloud Run container instance (`max-instances=1` preserves exact single-instance consistency on low traffic; scale out after adopting `supabase/proposed/0012_cloud_run_enhancements.sql` or Redis).
 
-### Production Runtime Requirements & Operational Controls
-- **Native Node v22 TypeScript boot**: `npm start` executes `node server.ts` directly in Node strip-only TS mode (constructor parameter properties are avoided across `server/` so Node v22+ boots without transpile steps).
-- **Fail-closed production checks**: `NODE_ENV=production` rejects requests with `503` if `SUPABASE_SERVICE_ROLE_KEY`, `CREDENTIAL_ENCRYPTION_KEY`, or `SESSION_SECRET` are missing or invalid.
-- **Session & OAuth cookies**: OAuth state nonce cookies automatically set `Secure` and `SameSite=None` when `APP_URL` uses HTTPS or `NODE_ENV=production`, and `SameSite=Lax` for local HTTP development.
-- **Rate limiting & logging**: Sliding-window rate limiters guard `/api/ai/*` (including `/api/ai/confirm`), `/api/james/*`, `/api/integrations/*`, and `/auth/callback` with bounded bucket storage (`MAX_RATE_BUCKETS = 2000`), while `500` errors log internally without leaking stack traces or secret material to clients.
-
-## Local / Container Runtime
+## Local Verification Commands
 - Development: `npm run dev` (`tsx server.ts` on `0.0.0.0:3000`)
 - Type check: `npm run typecheck`
-- Tests: `npm run test` (set `LIVE_SUPABASE_TEST=1`, `TEST_SUPABASE_WORKSPACE_CONFIRMED=1`, and `TEST_SUPABASE_*` to run live DB round-trip tests against a dedicated test workspace)
+- Tests: `npm run test` (live DB round-trip tests only run when `LIVE_SUPABASE_TEST=1`, `TEST_SUPABASE_WORKSPACE_CONFIRMED=1`, and `TEST_SUPABASE_*` env vars are explicitly provided)
 - Production build: `npm run build`
-- Production server: `NODE_ENV=production npm start` (`node server.ts` on Node v22+)
-
+- Production boot: `NODE_ENV=production PORT=8080 node server.ts`

@@ -173,10 +173,11 @@ export function IntegrationsModule({ onOpenAuth }: { onOpenAuth: () => void }) {
     };
   }, [loadAll]);
 
-  const handleConnect = async (providerId: string) => {
+  const handleConnect = async (providerId: string, forceWriteScope?: boolean) => {
     setError(null);
     setNotice(null);
     setConnecting(providerId);
+    const includeWrite = typeof forceWriteScope === 'boolean' ? forceWriteScope : requestWriteScope;
 
     // Open blank popup synchronously inside the click gesture to prevent popup blocking
     const popup = window.open('about:blank', 'yankho_oauth_popup', 'width=540,height=680');
@@ -190,7 +191,7 @@ export function IntegrationsModule({ onOpenAuth }: { onOpenAuth: () => void }) {
     try {
       const res = await authedFetch(`/api/integrations/${encodeURIComponent(providerId)}/connect`, {
         method: 'POST',
-        body: JSON.stringify({ workspaceId, includeWriteScope: requestWriteScope }),
+        body: JSON.stringify({ workspaceId, includeWriteScope: includeWrite }),
       });
       const authUrl = String(res.url ?? '');
       if (!authUrl) throw new Error('Server did not return an authorization URL.');
@@ -259,6 +260,24 @@ export function IntegrationsModule({ onOpenAuth }: { onOpenAuth: () => void }) {
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sync failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePurgeRetention = async () => {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await authedFetch('/api/integrations/retention/purge', {
+        method: 'POST',
+        body: JSON.stringify({ workspaceId }),
+      });
+      setNotice(`Retention purge complete: ${Number(res.purgedRecords ?? 0)} expired external record(s) removed.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Retention purge failed.');
     } finally {
       setBusy(false);
     }
@@ -466,18 +485,38 @@ export function IntegrationsModule({ onOpenAuth }: { onOpenAuth: () => void }) {
                             <span>Sync enabled</span>
                           </label>
                         </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-slate-500">Retention (days):</span>
-                          <input
-                            type="number"
-                            min={7}
-                            max={3650}
-                            defaultValue={p.connection.retentionDays}
-                            onBlur={(e) =>
-                              void handleTogglePermission(p.id, { retentionDays: Number(e.target.value) })
-                            }
-                            className={`${inputClass} w-24 min-h-[32px] py-1`}
-                          />
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-slate-500">Retention (days):</span>
+                            <input
+                              type="number"
+                              min={7}
+                              max={3650}
+                              defaultValue={p.connection.retentionDays}
+                              onBlur={(e) =>
+                                void handleTogglePermission(p.id, { retentionDays: Number(e.target.value) })
+                              }
+                              className={`${inputClass} w-24 min-h-[32px] py-1`}
+                            />
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handlePurgeRetention()}
+                              className={secondaryBtnClass}
+                            >
+                              Purge Expired
+                            </button>
+                          </div>
+                          {!hasWrite && p.writeScopes.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={!p.credentialsConfigured || connecting === p.id}
+                              onClick={() => void handleConnect(p.id, true)}
+                              className={secondaryBtnClass}
+                            >
+                              {connecting === p.id ? 'Reconnecting...' : 'Grant Write Access'}
+                            </button>
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                           <button

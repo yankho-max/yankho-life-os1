@@ -1,5 +1,13 @@
 export type AIProviderId = 'gemini' | 'openai' | 'anthropic';
 
+export type AIErrorCode =
+  | 'missing_key'
+  | 'invalid_credentials'
+  | 'quota_exceeded'
+  | 'model_not_found'
+  | 'network_error'
+  | 'upstream_error';
+
 export type AgentRoleId =
   | 'orchestrator'
   | 'planner'
@@ -36,6 +44,7 @@ export interface ProposedToolCall {
 
 export interface ChatTurnRequest {
   provider: AIProviderId;
+  model?: string;
   agent: AgentRoleId;
   prompt: string;
   contextSnapshot: Record<string, unknown>;
@@ -72,9 +81,11 @@ export interface AIProviderAdapter {
     prompt: string;
     history: Array<{ role: 'user' | 'assistant'; text: string }>;
     tools: AIToolDefinition[];
+    model?: string;
   }): Promise<{
     text: string;
     model: string;
     rawCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
   }>;
 }
+

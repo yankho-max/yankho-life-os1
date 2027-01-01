@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Plus, Sparkles, Trash2 } from 'lucide-react';
 import {
   buildDerivedNotifications,
@@ -9,12 +9,14 @@ import {
   todayISO,
 } from '../lib/calculations.ts';
 import { computeNetBalanceMinor, formatMinor, summarizeTransactionsByCurrency } from '../lib/money.ts';
+import { findOrInitDailyPlan } from '../lib/workspaceFeatures.ts';
 import { useOS } from '../lib/store.tsx';
 import type { ModuleSlug, Priority, Task } from '../types/os.ts';
 import {
   dangerBtnClass,
   EmptyState,
   inputClass,
+  labelClass,
   MetricStrip,
   Panel,
   primaryBtnClass,
@@ -38,6 +40,22 @@ export function CommandCentre({
   const today = todayISO();
   const month = currentMonthISO();
   const currency = data.settings.defaultCurrency;
+
+  const [planDate, setPlanDate] = useState(today);
+  const existingPlan = data.dailyPlans.find((p) => p.planDate === planDate);
+  const [focusTheme, setFocusTheme] = useState('');
+  const [topPrioritiesText, setTopPrioritiesText] = useState('');
+  const [reflection, setReflection] = useState('');
+  const [energyLevel, setEnergyLevel] = useState<number | null>(null);
+  const [planNotice, setPlanNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const draft = findOrInitDailyPlan(data.dailyPlans, planDate);
+    setFocusTheme(draft.focusTheme);
+    setTopPrioritiesText(draft.topPriorities.join('\n'));
+    setReflection(draft.reflection);
+    setEnergyLevel(draft.energyLevel);
+  }, [data.dailyPlans, planDate]);
 
   const hour = new Date().getHours();
   const greeting =
@@ -91,6 +109,24 @@ export function CommandCentre({
       ...task,
       status: task.status === 'done' ? 'todo' : 'done',
     });
+  };
+
+  const handleSaveDailyPlan = (e: React.FormEvent) => {
+    e.preventDefault();
+    const priorities = topPrioritiesText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    upsertItem('dailyPlans', {
+      ...(existingPlan ? { id: existingPlan.id } : {}),
+      planDate,
+      focusTheme: focusTheme.trim(),
+      topPriorities: priorities,
+      reflection: reflection.trim(),
+      schedule: existingPlan?.schedule ?? null,
+      energyLevel,
+    });
+    setPlanNotice(`Saved daily plan for ${planDate}.`);
   };
 
   const isEmptyWorkspace =
@@ -325,6 +361,101 @@ export function CommandCentre({
                 })}
               </ul>
             )}
+          </Panel>
+
+          <Panel
+            title="Daily Plan & Reflection"
+            subtitle="Set daily focus theme, top priorities, energy check-in, and end-of-day reflection."
+            action={
+              <input
+                type="date"
+                value={planDate}
+                onChange={(e) => {
+                  setPlanDate(e.target.value || today);
+                  setPlanNotice(null);
+                }}
+                aria-label="Daily plan date"
+                className={`${inputClass} w-40 min-h-[34px] py-1 text-xs font-mono`}
+              />
+            }
+          >
+            <form onSubmit={handleSaveDailyPlan} className="space-y-3">
+              <div>
+                <label className={labelClass} htmlFor="daily-focus-theme">Focus Theme</label>
+                <input
+                  id="daily-focus-theme"
+                  value={focusTheme}
+                  onChange={(e) => setFocusTheme(e.target.value)}
+                  placeholder="Deep study block & sprint delivery"
+                  className={inputClass}
+                />
+              </div>
+              <div>
+                <label className={labelClass} htmlFor="daily-top-priorities">Top Priorities (one per line)</label>
+                <textarea
+                  id="daily-top-priorities"
+                  rows={3}
+                  value={topPrioritiesText}
+                  onChange={(e) => setTopPrioritiesText(e.target.value)}
+                  placeholder="Finish calculus problem set&#10;Review weekly budget"
+                  className={inputClass}
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <span className={labelClass}>Energy Level (1–5)</span>
+                  <div className="flex items-center gap-1.5">
+                    {[1, 2, 3, 4, 5].map((lvl) => (
+                      <button
+                        key={lvl}
+                        type="button"
+                        onClick={() => setEnergyLevel(energyLevel === lvl ? null : lvl)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-mono border cursor-pointer transition-colors ${
+                          energyLevel === lvl
+                            ? 'bg-blue-600 border-blue-600 text-white'
+                            : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {lvl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className={labelClass} htmlFor="daily-reflection">Reflection</label>
+                  <input
+                    id="daily-reflection"
+                    value={reflection}
+                    onChange={(e) => setReflection(e.target.value)}
+                    placeholder="Key takeaway or blocker"
+                    className={inputClass}
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-2">
+                  <button type="submit" className={primaryBtnClass}>
+                    <span>{existingPlan ? 'Update Daily Plan' : 'Save Daily Plan'}</span>
+                  </button>
+                  {existingPlan && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        deleteItem('dailyPlans', existingPlan.id, `Daily plan ${planDate}`);
+                        setPlanNotice(`Removed daily plan for ${planDate}.`);
+                      }}
+                      className={dangerBtnClass}
+                      aria-label={`Delete daily plan for ${planDate}`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                {planNotice && (
+                  <span className="text-xs text-emerald-700 dark:text-emerald-300">{planNotice}</span>
+                )}
+              </div>
+            </form>
           </Panel>
 
           <Panel

@@ -1,8 +1,35 @@
-import { GoogleGenAI } from '@google/genai';
-import type { AIProviderAdapter, AIToolDefinition } from '../types.ts';
+import { GoogleGenAI, type FunctionDeclaration } from '@google/genai';
+import type { AIErrorCode, AIProviderAdapter, AIToolDefinition } from '../types.ts';
+
+export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
+
+export const SUPPORTED_GEMINI_MODELS = [
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-2.5-flash',
+] as const;
+
+const GEMINI_NO_THINKING_BUDGET_MODELS = new Set([
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-carbon',
+]);
 
 function resolveGeminiApiKey(): string {
-  return (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+  return (process.env.GEMINI_API_KEY || '').trim();
+}
+
+export function resolveGeminiApiVersion(): string {
+  return (process.env.GEMINI_API_VERSION || '').trim() || 'v1beta';
+}
+
+export function isValidModelId(model: string): boolean {
+  return /^[a-zA-Z0-9._-]{2,80}$/.test(model);
 }
 
 function sanitizeErrorMessage(message: string, secret: string): string {
@@ -10,22 +37,118 @@ function sanitizeErrorMessage(message: string, secret: string): string {
   return message.split(secret).join('[REDACTED]');
 }
 
-function attachUpstreamStatus(message: string, statusCode: number): Error {
-  const err = new Error(message) as Error & { statusCode?: number };
+function createClassifiedError(
+  message: string,
+  statusCode: number,
+  errorCode: AIErrorCode
+): Error & { statusCode: number; errorCode: AIErrorCode } {
+  const err = new Error(message) as Error & { statusCode: number; errorCode: AIErrorCode };
   err.statusCode = statusCode;
+  err.errorCode = errorCode;
   return err;
+}
+
+function extractUpstreamStatus(rawErr: unknown): number {
+  const status =
+    (rawErr as { status?: unknown; statusCode?: unknown })?.status ??
+    (rawErr as { statusCode?: unknown })?.statusCode;
+  return typeof status === 'number' ? status : 502;
+}
+
+function isNotFoundError(rawErr: unknown, rawMsg: string): boolean {
+  const status = extractUpstreamStatus(rawErr);
+  return status === 404 || /\b404\b|NOT_FOUND/i.test(rawMsg);
+}
+
+function isNetworkError(rawMsg: string): boolean {
+  return /fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|network error|socket hang up/i.test(
+    rawMsg
+  );
+}
+
+function mapGeminiUpstreamError(rawErr: unknown, apiKey: string, model: string): Error {
+  const upstreamStatus = extractUpstreamStatus(rawErr);
+  const rawMsg = rawErr instanceof Error ? rawErr.message : 'Gemini request failed.';
+  const safeMsg = sanitizeErrorMessage(rawMsg, apiKey).slice(0, 260);
+
+  if (isNetworkError(safeMsg)) {
+    return createClassifiedError(
+      `Network failure reaching the Gemini API for model "${model}": ${safeMsg}`,
+      502,
+      'network_error'
+    );
+  }
+  if (upstreamStatus === 429 || /RESOURCE_EXHAUSTED|quota/i.test(safeMsg)) {
+    return createClassifiedError(
+      `Gemini quota exceeded or rate limited for model "${model}": ${safeMsg}`,
+      429,
+      'quota_exceeded'
+    );
+  }
+  if (
+    upstreamStatus === 401 ||
+    upstreamStatus === 403 ||
+    /API_KEY_INVALID|PERMISSION_DENIED|invalid api key/i.test(safeMsg)
+  ) {
+    return createClassifiedError(
+      `Gemini authentication failed (${upstreamStatus}): verify GEMINI_API_KEY in the server environment or Secret Manager. ${safeMsg}`,
+      502,
+      'invalid_credentials'
+    );
+  }
+  if (isNotFoundError(rawErr, safeMsg)) {
+    return createClassifiedError(
+      `Gemini model "${model}" was not found or is unsupported on API version "${resolveGeminiApiVersion()}". Set GEMINI_MODEL to a valid model ID (default: ${DEFAULT_GEMINI_MODEL}). ${safeMsg}`,
+      404,
+      'model_not_found'
+    );
+  }
+  return createClassifiedError(
+    `Gemini provider error (${upstreamStatus}) for model "${model}": ${safeMsg}`,
+    502,
+    'upstream_error'
+  );
+}
+
+function createGeminiClient(apiKey: string, apiVersion: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
 }
 
 export class GeminiAdapter implements AIProviderAdapter {
   readonly id = 'gemini' as const;
-  readonly defaultModel = 'gemini-helium';
+  readonly defaultModel = DEFAULT_GEMINI_MODEL;
 
   isConfigured(): boolean {
     return resolveGeminiApiKey().length > 0;
   }
 
-  resolveModel(): string {
-    return (process.env.GEMINI_MODEL || '').trim() || this.defaultModel;
+  resolveModel(requestedModel?: string): string {
+    const candidate = (requestedModel || '').trim();
+    if (candidate && isValidModelId(candidate)) {
+      return candidate;
+    }
+    const envModel = (process.env.GEMINI_MODEL || '').trim();
+    if (envModel && isValidModelId(envModel)) {
+      return envModel;
+    }
+    return this.defaultModel;
+  }
+
+  listSelectableModels(): string[] {
+    const envModel = (process.env.GEMINI_MODEL || '').trim();
+    const list: string[] = [...SUPPORTED_GEMINI_MODELS];
+    if (envModel && isValidModelId(envModel) && !list.includes(envModel)) {
+      list.unshift(envModel);
+    }
+    return list;
   }
 
   async runTurn(input: {
@@ -33,20 +156,20 @@ export class GeminiAdapter implements AIProviderAdapter {
     prompt: string;
     history: Array<{ role: 'user' | 'assistant'; text: string }>;
     tools: AIToolDefinition[];
+    model?: string;
   }) {
     const apiKey = resolveGeminiApiKey();
     if (!apiKey) {
-      throw attachUpstreamStatus(
-        'Gemini API key is not configured on the server (set GEMINI_API_KEY).',
-        503
+      throw createClassifiedError(
+        'GEMINI_API_KEY is not configured in the server runtime environment or Secret Manager. Selecting a build model in AI Studio does not automatically supply a runtime API key.',
+        503,
+        'missing_key'
       );
     }
 
-    const model = this.resolveModel();
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
+    const model = this.resolveModel(input.model);
+    const apiVersion = resolveGeminiApiVersion();
+    const ai = createGeminiClient(apiKey, apiVersion);
 
     const formattedHistory = input.history
       .slice(-8)
@@ -64,58 +187,90 @@ export class GeminiAdapter implements AIProviderAdapter {
       parameters: tool.parameters,
     }));
 
-    let interaction: Awaited<ReturnType<typeof ai.interactions.create>>;
+    // Primary path: @google/genai Interactions API on explicit v1beta endpoint
     try {
-      interaction = await ai.interactions.create({
+      const interaction = await ai.interactions.create({
         model,
         input: combinedPrompt,
         system_instruction: input.systemInstruction,
-        tools: functionTools,
+        ...(functionTools.length > 0 ? { tools: functionTools } : {}),
         store: false,
       });
-    } catch (rawErr) {
-      const upstreamStatus =
-        typeof (rawErr as { status?: unknown })?.status === 'number'
-          ? (rawErr as { status: number }).status
-          : 502;
-      const rawMsg = rawErr instanceof Error ? rawErr.message : 'Gemini request failed.';
-      const safeMsg = sanitizeErrorMessage(rawMsg, apiKey).slice(0, 240);
-      if (upstreamStatus === 429) {
-        throw attachUpstreamStatus(`Gemini rate limit or quota exceeded: ${safeMsg}`, 429);
+
+      const rawCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'function_call') {
+          rawCalls.push({
+            id: step.id ?? crypto.randomUUID(),
+            name: step.name,
+            arguments:
+              step.arguments && typeof step.arguments === 'object'
+                ? (step.arguments as Record<string, unknown>)
+                : {},
+          });
+        }
       }
-      if (upstreamStatus === 401 || upstreamStatus === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(safeMsg)) {
-        throw attachUpstreamStatus(
-          `Gemini authentication failed (${upstreamStatus}): check GEMINI_API_KEY in server environment variables. ${safeMsg}`,
-          502
-        );
+
+      const text =
+        interaction.output_text?.trim() ||
+        (rawCalls.length > 0
+          ? 'I prepared proposed actions below for your review and confirmation.'
+          : 'No response text was returned by the model.');
+
+      return { text, model, rawCalls };
+    } catch (interactionErr) {
+      const msg = interactionErr instanceof Error ? interactionErr.message : '';
+      // Only try models.generateContent fallback if the Interactions route/endpoint returns 404 NOT_FOUND
+      if (!isNotFoundError(interactionErr, msg)) {
+        throw mapGeminiUpstreamError(interactionErr, apiKey, model);
       }
-      throw attachUpstreamStatus(`Gemini provider error (${upstreamStatus}): ${safeMsg}`, 502);
+      // For Gemini 4 / Helium models, do not silently switch models — only retry same model on generateContent
+      if (GEMINI_NO_THINKING_BUDGET_MODELS.has(model) && !/\/interactions/i.test(msg)) {
+        throw mapGeminiUpstreamError(interactionErr, apiKey, model);
+      }
     }
 
-    const rawCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
-    for (const step of interaction.steps ?? []) {
-      if (step.type === 'function_call') {
+    // Fallback path: standard generateContent API on the same model when /interactions route is unavailable
+    try {
+      const functionDeclarations: FunctionDeclaration[] = input.tools.map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        parametersJsonSchema: tool.parameters,
+      }));
+
+      const generated = await ai.models.generateContent({
+        model,
+        contents: combinedPrompt,
+        config: {
+          systemInstruction: input.systemInstruction,
+          ...(functionDeclarations.length > 0
+            ? { tools: [{ functionDeclarations }] }
+            : {}),
+        },
+      });
+
+      const rawCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+      for (const fc of generated.functionCalls ?? []) {
+        if (!fc.name) continue;
         rawCalls.push({
-          id: step.id ?? crypto.randomUUID(),
-          name: step.name,
+          id: fc.id ?? crypto.randomUUID(),
+          name: fc.name,
           arguments:
-            step.arguments && typeof step.arguments === 'object'
-              ? (step.arguments as Record<string, unknown>)
+            fc.args && typeof fc.args === 'object'
+              ? (fc.args as Record<string, unknown>)
               : {},
         });
       }
+
+      const text =
+        generated.text?.trim() ||
+        (rawCalls.length > 0
+          ? 'I prepared proposed actions below for your review and confirmation.'
+          : 'No response text was returned by the model.');
+
+      return { text, model, rawCalls };
+    } catch (fallbackErr) {
+      throw mapGeminiUpstreamError(fallbackErr, apiKey, model);
     }
-
-    const text =
-      interaction.output_text?.trim() ||
-      (rawCalls.length > 0
-        ? 'I prepared proposed actions below for your review and confirmation.'
-        : 'No response text was returned by the model.');
-
-    return {
-      text,
-      model,
-      rawCalls,
-    };
   }
 }

@@ -11,11 +11,13 @@ import {
   STATE_COOKIE_NAME,
   consumeOAuthStateRecord,
   createOAuthStateRecord,
+  getAllowedOrigins,
   getAppUrl,
   getOAuthRedirectUri,
   isAllowedRequestOrigin,
   parseCookieHeader,
   renderOAuthCallbackHtml,
+  resolveRequestOrigin,
   type OAuthStateStore,
 } from './oauth.ts';
 import {
@@ -28,6 +30,7 @@ import {
 import type { IntegrationProviderId } from './types.ts';
 import { getIntegrationsStore, type IntegrationsStore } from './vault.ts';
 import type { RequestAuthenticator } from '../security/auth.ts';
+import { sendSafeError } from '../security/errorHandler.ts';
 
 function getStateCookieOptions() {
   const isHttps = getAppUrl().startsWith('https://') || process.env.NODE_ENV === 'production';
@@ -44,12 +47,7 @@ function isWorkspaceAdmin(role: string): boolean {
 }
 
 function sendRouteError(res: express.Response, err: unknown, fallbackMessage: string) {
-  const status =
-    typeof (err as { statusCode?: unknown })?.statusCode === 'number'
-      ? (err as { statusCode: number }).statusCode
-      : 500;
-  const message = err instanceof Error ? err.message : fallbackMessage;
-  res.status(status).json({ error: message });
+  sendSafeError(res, err, fallbackMessage, 'api/integrations');
 }
 
 export function createIntegrationsRouter(params: {
@@ -115,11 +113,18 @@ export function createIntegrationsRouter(params: {
         })
       );
 
+      const reqOrigin = resolveRequestOrigin({
+        originHeader: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+        protocol: req.protocol,
+        host: req.get('host'),
+      });
+
       res.json({
         persistenceMode: store().persistenceMode,
         encryptionKeyConfigured: isEncryptionKeyConfigured(),
         appUrl: getAppUrl(),
-        callbackUrl: getOAuthRedirectUri(),
+        allowedOrigins: getAllowedOrigins(),
+        callbackUrl: getOAuthRedirectUri(reqOrigin),
         providers,
         syncHistory: history,
       });
@@ -179,9 +184,21 @@ export function createIntegrationsRouter(params: {
         maxAge: 10 * 60 * 1000,
       });
 
+      const resolvedOrigin = resolveRequestOrigin({
+        originHeader: origin,
+        protocol: req.protocol,
+        host: req.get('host'),
+      });
+      const redirectUri = getOAuthRedirectUri(resolvedOrigin);
+
       if (providerId === 'google_calendar') {
-        const url = buildGoogleCalendarAuthUrl({ state, codeChallenge, includeWriteScope });
-        res.json({ url, callbackUrl: getOAuthRedirectUri() });
+        const url = buildGoogleCalendarAuthUrl({
+          state,
+          codeChallenge,
+          includeWriteScope,
+          redirectUri,
+        });
+        res.json({ url, callbackUrl: redirectUri });
         return;
       }
 
@@ -286,6 +303,11 @@ export function createIntegrationsRouter(params: {
             : conn.retentionDays,
       });
 
+      let retentionSummary = { updatedCount: 0, purgedCount: 0 };
+      if (typeof body.retentionDays === 'number' && updated.retentionDays !== conn.retentionDays) {
+        retentionSummary = await store().updateExternalRecordsRetention(conn.id, updated.retentionDays);
+      }
+
       await store().upsertPermissionGrant({
         connectionId: conn.id,
         workspaceId: principal.workspaceId,
@@ -311,12 +333,28 @@ export function createIntegrationsRouter(params: {
         providerId,
         actorUserId: principal.userId,
         action: 'permissions_updated',
-        summary: `Updated permissions (read=${updated.readEnabled}, write=${updated.writeEnabled}, sync=${updated.syncEnabled}, retention=${updated.retentionDays}d).`,
+        summary: `Updated permissions (read=${updated.readEnabled}, write=${updated.writeEnabled}, sync=${updated.syncEnabled}, retention=${updated.retentionDays}d; updated=${retentionSummary.updatedCount}, purged=${retentionSummary.purgedCount}).`,
       });
 
-      res.json({ connection: updated });
+      res.json({ connection: updated, retention: retentionSummary });
     } catch (err) {
       sendRouteError(res, err, 'Failed to update integration permissions.');
+    }
+  });
+
+  // Explicit expired external records purge endpoint
+  router.post('/retention/purge', async (req, res) => {
+    try {
+      const principal = await authRequest(req, res);
+      if (!principal) return;
+      if (!isWorkspaceAdmin(principal.role)) {
+        res.status(403).json({ error: 'Only workspace owners or admins can purge expired external records.' });
+        return;
+      }
+      const purgedCount = await store().purgeExpiredExternalRecords(principal.workspaceId);
+      res.json({ ok: true, purgedCount });
+    } catch (err) {
+      sendRouteError(res, err, 'Failed to purge expired external records.');
     }
   });
 
@@ -373,6 +411,7 @@ export function createIntegrationsRouter(params: {
       if (syncRes.deletedExternalIds.length > 0) {
         await store().deleteExternalRecords(connection.id, syncRes.deletedExternalIds);
       }
+      await store().purgeExpiredExternalRecords(principal.workspaceId);
 
       const completedAt = new Date().toISOString();
       await store().upsertSyncCursor({
@@ -425,7 +464,7 @@ export function createIntegrationsRouter(params: {
       try {
         const conn = await store().getConnection(principal.workspaceId, providerId);
         if (conn) {
-          await store().upsertConnection({ ...conn, healthStatus: 'error', lastSyncStatus: 'failed', lastError: msg });
+          await store().upsertConnection({ ...conn, healthStatus: 'error', lastSyncStatus: 'failed', lastError: status === 500 ? 'Sync execution failed.' : msg });
           await store().recordSyncHistory({
             workspaceId: principal.workspaceId,
             connectionId: conn.id,
@@ -436,7 +475,7 @@ export function createIntegrationsRouter(params: {
             itemsUpserted: 0,
             itemsDeleted: 0,
             conflicts: 0,
-            errorMessage: msg,
+            errorMessage: status === 500 ? 'Sync execution failed.' : msg,
             startedAt,
             completedAt: new Date().toISOString(),
           });
@@ -444,7 +483,7 @@ export function createIntegrationsRouter(params: {
       } catch {
         // Primary error takes precedence; avoid masking persistence outage
       }
-      res.status(status).json({ error: msg });
+      sendRouteError(res, err, 'Failed to sync provider.');
     }
   });
 
@@ -529,9 +568,16 @@ export async function handleOAuthCallback(
       throw new Error(`Callback not implemented for ${pending.providerId}`);
     }
 
+    const callbackOrigin = resolveRequestOrigin({
+      protocol: req.protocol,
+      host: req.get('host'),
+    });
+    const redirectUri = getOAuthRedirectUri(callbackOrigin);
+
     const { tokens, accountId, accountLabel } = await exchangeGoogleCalendarCode({
       code,
       codeVerifier: pending.codeVerifier,
+      redirectUri,
     });
 
     const existing = await activeStore.getConnection(pending.workspaceId, pending.providerId);
@@ -592,7 +638,10 @@ export async function handleOAuthCallback(
 
     res.type('html').send(renderOAuthCallbackHtml(true, pending.providerId));
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Token exchange failed';
-    res.status(500).type('html').send(renderOAuthCallbackHtml(false, pending.providerId, msg));
+    console.error('[auth/callback] OAuth exchange error:', err instanceof Error ? err.message : err);
+    res
+      .status(500)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, pending.providerId, 'OAuth token exchange failed.'));
   }
 }

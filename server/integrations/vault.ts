@@ -46,6 +46,11 @@ export interface IntegrationsStore {
   deleteExternalRecords(connectionId: string, externalIds: string[]): Promise<void>;
   listExternalRecords(workspaceId: string, opts?: { providerId?: IntegrationProviderId; limit?: number }): Promise<ExternalSourceRecord[]>;
   clearExternalRecordsForConnection(connectionId: string): Promise<void>;
+  updateExternalRecordsRetention(
+    connectionId: string,
+    retentionDays: number
+  ): Promise<{ updatedCount: number; purgedCount: number }>;
+  purgeExpiredExternalRecords(workspaceId?: string): Promise<number>;
 
   logAudit(event: Omit<IntegrationAuditEvent, 'id' | 'createdAt'>): Promise<IntegrationAuditEvent>;
   listAudit(workspaceId: string, limit?: number): Promise<IntegrationAuditEvent[]>;
@@ -241,6 +246,46 @@ export class InMemoryIntegrationsStore implements IntegrationsStore {
     for (const [k, rec] of this.records.entries()) {
       if (rec.connectionId === connectionId) this.records.delete(k);
     }
+  }
+
+  async updateExternalRecordsRetention(
+    connectionId: string,
+    retentionDays: number
+  ): Promise<{ updatedCount: number; purgedCount: number }> {
+    const nowMs = Date.now();
+    const daysMs = Math.max(1, retentionDays) * 24 * 60 * 60 * 1000;
+    let updatedCount = 0;
+    let purgedCount = 0;
+
+    for (const [k, rec] of this.records.entries()) {
+      if (rec.connectionId !== connectionId) continue;
+      const baseMs = Date.parse(rec.fetchedAt) || nowMs;
+      const nextExpiresMs = baseMs + daysMs;
+      if (nextExpiresMs <= nowMs) {
+        this.records.delete(k);
+        purgedCount += 1;
+      } else {
+        this.records.set(k, {
+          ...rec,
+          retentionExpiresAt: new Date(nextExpiresMs).toISOString(),
+        });
+        updatedCount += 1;
+      }
+    }
+    return { updatedCount, purgedCount };
+  }
+
+  async purgeExpiredExternalRecords(workspaceId?: string): Promise<number> {
+    const nowMs = Date.now();
+    let purged = 0;
+    for (const [k, rec] of this.records.entries()) {
+      if (workspaceId && rec.workspaceId !== workspaceId) continue;
+      if (rec.retentionExpiresAt && Date.parse(rec.retentionExpiresAt) <= nowMs) {
+        this.records.delete(k);
+        purged += 1;
+      }
+    }
+    return purged;
   }
 
   async logAudit(event: Omit<IntegrationAuditEvent, 'id' | 'createdAt'>): Promise<IntegrationAuditEvent> {
@@ -700,6 +745,80 @@ export class SupabaseIntegrationsStore implements IntegrationsStore {
     if (error) {
       throw new IntegrationsPersistenceError(`Failed to purge external records from Supabase: ${error.message}`);
     }
+  }
+
+  async updateExternalRecordsRetention(
+    connectionId: string,
+    retentionDays: number
+  ): Promise<{ updatedCount: number; purgedCount: number }> {
+    const { data, error } = await this.client
+      .schema('integrations')
+      .from('external_records')
+      .select('id, fetched_at')
+      .eq('connection_id', connectionId);
+    if (error) {
+      throw new IntegrationsPersistenceError(`Failed to inspect external records for retention update: ${error.message}`);
+    }
+    const rows = Array.isArray(data) ? (data as Array<{ id: string; fetched_at: string }>) : [];
+    if (rows.length === 0) return { updatedCount: 0, purgedCount: 0 };
+
+    const nowMs = Date.now();
+    const daysMs = Math.max(1, retentionDays) * 24 * 60 * 60 * 1000;
+    const expiredIds: string[] = [];
+    const updates: Array<{ id: string; retentionExpiresAt: string }> = [];
+
+    for (const row of rows) {
+      const baseMs = Date.parse(row.fetched_at) || nowMs;
+      const nextExpiresMs = baseMs + daysMs;
+      if (nextExpiresMs <= nowMs) {
+        expiredIds.push(row.id);
+      } else {
+        updates.push({ id: row.id, retentionExpiresAt: new Date(nextExpiresMs).toISOString() });
+      }
+    }
+
+    if (expiredIds.length > 0) {
+      const { error: delErr } = await this.client
+        .schema('integrations')
+        .from('external_records')
+        .delete()
+        .eq('connection_id', connectionId)
+        .in('id', expiredIds);
+      if (delErr) {
+        throw new IntegrationsPersistenceError(`Failed to delete expired external records: ${delErr.message}`);
+      }
+    }
+
+    for (const item of updates) {
+      const { error: updErr } = await this.client
+        .schema('integrations')
+        .from('external_records')
+        .update({ retention_expires_at: item.retentionExpiresAt })
+        .eq('id', item.id)
+        .eq('connection_id', connectionId);
+      if (updErr) {
+        throw new IntegrationsPersistenceError(`Failed to update record retention window: ${updErr.message}`);
+      }
+    }
+
+    return { updatedCount: updates.length, purgedCount: expiredIds.length };
+  }
+
+  async purgeExpiredExternalRecords(workspaceId?: string): Promise<number> {
+    const nowIso = new Date().toISOString();
+    let query = this.client
+      .schema('integrations')
+      .from('external_records')
+      .delete()
+      .lte('retention_expires_at', nowIso);
+    if (workspaceId) {
+      query = query.eq('workspace_id', workspaceId);
+    }
+    const { data, error } = await query.select('id');
+    if (error) {
+      throw new IntegrationsPersistenceError(`Failed to purge expired external records: ${error.message}`);
+    }
+    return Array.isArray(data) ? data.length : 0;
   }
 
   async logAudit(event: Omit<IntegrationAuditEvent, 'id' | 'createdAt'>): Promise<IntegrationAuditEvent> {

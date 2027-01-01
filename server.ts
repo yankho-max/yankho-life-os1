@@ -45,11 +45,23 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (base === 'index.html' || base === 'sw.js' || base === 'manifest.webmanifest') {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.use((req, res, next) => {
       if (req.method === 'GET' || req.method === 'HEAD') {
         const indexFile = path.join(distDir, 'index.html');
         if (fs.existsSync(indexFile)) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           res.sendFile(indexFile);
           return;
         }
@@ -62,9 +74,32 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  const httpServer = app.listen(port, '0.0.0.0', () => {
     console.log(`Yankho Life OS listening on http://0.0.0.0:${port}`);
   });
+
+  // Cloud Run sends SIGTERM 10s before killing the container; drain active connections cleanly.
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down HTTP server cleanly...`);
+    const forceTimer = setTimeout(() => {
+      console.error('Graceful shutdown timed out after 9s; forcing exit.');
+      process.exit(1);
+    }, 9000);
+    forceTimer.unref();
+    httpServer.close((err) => {
+      clearTimeout(forceTimer);
+      if (err) {
+        console.error('Error closing HTTP server:', err);
+        process.exit(1);
+      }
+      process.exit(0);
+    });
+  };
+
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
+
+  return httpServer;
 }
 
 // Only start HTTP listener when executed directly as entrypoint (not imported in tests)

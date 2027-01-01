@@ -9,6 +9,7 @@ import type {
   MemoryCategory,
 } from './types.ts';
 import type { RequestAuthenticator } from '../security/auth.ts';
+import { sendSafeError } from '../security/errorHandler.ts';
 
 const VALID_AUTONOMY = new Set<AutonomyLevel>(['advisory', 'assisted', 'delegated_safe']);
 const VALID_STYLES = new Set<CommunicationStyle>([
@@ -58,9 +59,7 @@ export function createJamesRouter(params: {
   };
 
   const handleError = (res: express.Response, err: unknown) => {
-    const statusCode = (err as { statusCode?: number })?.statusCode ?? 500;
-    const message = err instanceof Error ? err.message : 'Unexpected server error.';
-    res.status(statusCode).json({ error: message });
+    sendSafeError(res, err, 'Unexpected James Core error.', 'api/james');
   };
 
   router.get('/agents', (_req, res) => {

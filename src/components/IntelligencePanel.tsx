@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Check, Send, ShieldAlert, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Calculator, Check, Send, ShieldAlert, X } from 'lucide-react';
 import {
   calculateOverallAcademicSummary,
   currentMonthISO,
@@ -14,9 +14,10 @@ import {
   detectMissingOrInconsistentLogs,
   formatDurationShort,
 } from '../lib/activityEngine.ts';
-import { readJsonResponseSafely } from '../lib/diagnostics.ts';
+import { describeAIErrorCode, readJsonResponseSafely } from '../lib/diagnostics.ts';
 import { useOS } from '../lib/store.tsx';
 import type { ActivityType, CurrencyCode, Priority } from '../types/os.ts';
+import { AIDiagnosticsPanel, type LiveDiagnosticTestState } from './AIDiagnosticsPanel.tsx';
 import {
   dangerBtnClass,
   inputClass,
@@ -51,6 +52,7 @@ interface ChatMessage {
   provider?: string;
   model?: string;
   routedAgent?: string;
+  errorCode?: string | null;
   uncertaintyNotes?: string[];
   escalatedToUser?: boolean;
   contextSources?: Array<{
@@ -63,13 +65,34 @@ interface ChatMessage {
   isError?: boolean;
 }
 
+interface LocalWorkspaceSummary {
+  generatedAt: string;
+  lines: string[];
+}
+
 export function IntelligencePanel({ onClose }: { onClose: () => void }) {
   const { data, user, getAccessToken, capabilities, upsertItem, deleteItem, logAIExecution, startActivitySession } = useOS();
-  const [provider, setProvider] = useState<AIProvider>('gemini');
+  const [provider, setProvider] = useState<AIProvider>(capabilities.defaultProvider ?? 'gemini');
+  const [selectedModel, setSelectedModel] = useState<string>(
+    capabilities.aiProviderDetails[capabilities.defaultProvider ?? 'gemini']?.model || 'gemini-helium'
+  );
   const [agent, setAgent] = useState<AgentRole>('orchestrator');
   const [prompt, setPrompt] = useState('');
   const [busy, setBusy] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [localSummary, setLocalSummary] = useState<LocalWorkspaceSummary | null>(null);
+  const [showDiagnostics, setShowDiagnostics] = useState(true);
+  const [lastDiagTest, setLastDiagTest] = useState<LiveDiagnosticTestState | null>(null);
+
+  const availableModels = capabilities.aiProviderDetails[provider]?.models ?? ['gemini-helium'];
+
+  useEffect(() => {
+    const providerModels = capabilities.aiProviderDetails[provider]?.models ?? [];
+    const defaultForProvider = capabilities.aiProviderDetails[provider]?.model || 'gemini-helium';
+    if (!selectedModel || (providerModels.length > 0 && !providerModels.includes(selectedModel))) {
+      setSelectedModel(defaultForProvider);
+    }
+  }, [provider, capabilities.aiProviderDetails, selectedModel]);
 
   const buildSnapshot = () => {
     const currency = data.settings.defaultCurrency;
@@ -139,7 +162,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
     };
   };
 
-  const runLocalBriefing = () => {
+  const calculateLocalWorkspaceSummary = () => {
     const today = todayISO();
     const currency = data.settings.defaultCurrency;
     const openTasks = data.tasks.filter((t) => t.status !== 'done');
@@ -154,26 +177,20 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
     const flags = detectMissingOrInconsistentLogs(data.activities, data.activityPreferences.timezone);
 
     const lines = [
-      `Daily Workspace Briefing (${today})`,
-      `• Tasks: ${openTasks.length} open, ${overdue.length} overdue, ${high.length} high/critical priority.`,
-      `• Habits: ${data.habits.length > 0 ? `${habitRate}% completion over last 7 days.` : 'No habits logged yet.'}`,
-      `• Academics: ${academic.activeCourses} active course(s), GPA ${academic.gpa4 !== null ? academic.gpa4.toFixed(2) : 'ungraded'}, ${formatDurationShort(study.weekActiveSeconds)} studied this week.`,
-      `• Sleep: ${sleep.lastNightMinutes !== null ? `last logged ${formatDurationShort(sleep.lastNightMinutes * 60)}` : 'no sessions logged yet'}${sleep.avgDurationMinutes !== null ? ` (avg ${formatDurationShort(sleep.avgDurationMinutes * 60)})` : ''}.`,
-      `• Finance: Net balance ${formatMinor(net, currency)} across ${data.accounts.length} account(s) and ${data.transactions.length} ledger entries.`,
-      `• Projects: ${data.projects.filter((p) => p.status === 'active').length} active project(s).`,
-      ...(flags.length > 0 ? [`• Activity log checks: ${flags.slice(0, 2).join(' ')}`] : []),
+      `Date: ${today}`,
+      `Tasks: ${openTasks.length} open, ${overdue.length} overdue, ${high.length} high/critical priority.`,
+      `Habits: ${data.habits.length > 0 ? `${habitRate}% completion over last 7 days.` : 'No habits logged yet.'}`,
+      `Academics: ${academic.activeCourses} active course(s), GPA ${academic.gpa4 !== null ? academic.gpa4.toFixed(2) : 'ungraded'}, ${formatDurationShort(study.weekActiveSeconds)} studied this week.`,
+      `Sleep: ${sleep.lastNightMinutes !== null ? `last logged ${formatDurationShort(sleep.lastNightMinutes * 60)}` : 'no sessions logged yet'}${sleep.avgDurationMinutes !== null ? ` (avg ${formatDurationShort(sleep.avgDurationMinutes * 60)})` : ''}.`,
+      `Finance: Net balance ${formatMinor(net, currency)} across ${data.accounts.length} account(s) and ${data.transactions.length} ledger entries.`,
+      `Projects: ${data.projects.filter((p) => p.status === 'active').length} active project(s).`,
+      ...(flags.length > 0 ? [`Activity log checks: ${flags.slice(0, 2).join(' ')}`] : []),
     ];
 
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: crypto.randomUUID(),
-        role: 'assistant',
-        text: lines.join('\n'),
-        provider: 'local-engine',
-        model: 'deterministic-briefing',
-      },
-    ]);
+    setLocalSummary({
+      generatedAt: new Date().toISOString(),
+      lines,
+    });
   };
 
   const handleSend = async (e: React.FormEvent) => {
@@ -190,10 +207,10 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
     try {
       const accessToken = getAccessToken();
       if (!accessToken || !user) {
-        const msg = 'Sign in with Supabase Auth to call /api/ai/chat. You can still run the local briefing below without cloud access.';
+        const msg = 'Live AI unavailable: sign in with Supabase Auth to call /api/ai/chat. Offline workspace records and local calculations remain available below (not AI-generated).';
         setMessages((prev) => [
           ...prev,
-          { id: crypto.randomUUID(), role: 'assistant', text: msg, isError: true },
+          { id: crypto.randomUUID(), role: 'assistant', text: msg, errorCode: 'unauthenticated', isError: true },
         ]);
         return;
       }
@@ -207,6 +224,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         body: JSON.stringify({
           workspaceId: data.settings.workspaceId,
           provider,
+          model: selectedModel,
           agent,
           prompt: trimmed,
           contextSnapshot: buildSnapshot(),
@@ -222,15 +240,23 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         logAIExecution({
           agentRole: agent,
           provider,
-          model: 'unavailable',
+          model: selectedModel,
           promptSummary: trimmed.slice(0, 120),
           toolNames: [],
           status: 'error',
           errorMessage: parsed.error,
         });
+        setLastDiagTest({
+          status: 'error',
+          provider,
+          model: selectedModel,
+          errorCode: 'backend_unreachable',
+          error: parsed.error,
+          checkedAt: new Date().toISOString(),
+        });
         setMessages((prev) => [
           ...prev,
-          { id: crypto.randomUUID(), role: 'assistant', text: parsed.error, isError: true },
+          { id: crypto.randomUUID(), role: 'assistant', text: parsed.error, errorCode: 'backend_unreachable', isError: true },
         ]);
         return;
       }
@@ -250,25 +276,44 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
         }>;
         toolCalls?: ProposedCall[];
         error?: string;
+        errorCode?: string;
       };
 
       if (!response.ok) {
         const msg = body.error ?? `Request failed (${response.status}).`;
+        const code = body.errorCode ?? (response.status === 503 ? 'missing_key' : response.status === 429 ? 'quota_exceeded' : 'upstream_error');
         logAIExecution({
           agentRole: agent,
           provider,
-          model: 'unavailable',
+          model: selectedModel,
           promptSummary: trimmed.slice(0, 120),
           toolNames: [],
           status: 'error',
           errorMessage: msg,
         });
+        setLastDiagTest({
+          status: 'error',
+          provider,
+          model: selectedModel,
+          errorCode: code,
+          error: msg,
+          checkedAt: new Date().toISOString(),
+        });
         setMessages((prev) => [
           ...prev,
-          { id: crypto.randomUUID(), role: 'assistant', text: msg, isError: true },
+          { id: crypto.randomUUID(), role: 'assistant', text: msg, errorCode: code, isError: true },
         ]);
         return;
       }
+
+      setLastDiagTest({
+        status: 'ok',
+        provider: (body.provider as AIProvider) ?? provider,
+        model: body.model ?? selectedModel,
+        errorCode: null,
+        error: null,
+        checkedAt: new Date().toISOString(),
+      });
 
       const calls = body.toolCalls ?? [];
       logAIExecution({
@@ -569,71 +614,102 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
           </button>
         </div>
 
-        <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 grid grid-cols-2 gap-2.5">
-          <select
-            value={agent}
-            onChange={(e) => setAgent(e.target.value as AgentRole)}
-            className={`${inputClass} text-xs min-h-[36px]`}
-            aria-label="Specialist agent"
-          >
-            <option value="orchestrator">Orchestrator</option>
-            <option value="planner">Daily Planner</option>
-            <option value="academics">Academics Specialist</option>
-            <option value="finance">Finance Specialist</option>
-            <option value="goals_habits">Goals & Habits</option>
-            <option value="projects">Projects Specialist</option>
-          </select>
-          <select
-            value={provider}
-            onChange={(e) => setProvider(e.target.value as AIProvider)}
-            className={`${inputClass} text-xs min-h-[36px]`}
-            aria-label="AI provider"
-          >
-            <option value="gemini">
-              Gemini ({capabilities.status === 'unreachable' ? 'backend unreachable' : capabilities.gemini ? 'ready' : 'unset'})
-            </option>
-            <option value="openai">
-              OpenAI ({capabilities.status === 'unreachable' ? 'backend unreachable' : capabilities.openai ? 'ready' : 'unset'})
-            </option>
-            <option value="anthropic">
-              Anthropic ({capabilities.status === 'unreachable' ? 'backend unreachable' : capabilities.anthropic ? 'ready' : 'unset'})
-            </option>
-          </select>
+        <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
+          <div className="grid grid-cols-2 gap-2.5">
+            <select
+              value={agent}
+              onChange={(e) => setAgent(e.target.value as AgentRole)}
+              className={`${inputClass} text-xs min-h-[36px]`}
+              aria-label="Specialist agent"
+            >
+              <option value="orchestrator">Orchestrator</option>
+              <option value="planner">Daily Planner</option>
+              <option value="academics">Academics Specialist</option>
+              <option value="finance">Finance Specialist</option>
+              <option value="goals_habits">Goals & Habits</option>
+              <option value="projects">Projects Specialist</option>
+            </select>
+            <select
+              value={provider}
+              onChange={(e) => {
+                const next = e.target.value as AIProvider;
+                setProvider(next);
+                setSelectedModel(capabilities.aiProviderDetails[next]?.model || 'gemini-helium');
+              }}
+              className={`${inputClass} text-xs min-h-[36px]`}
+              aria-label="AI provider"
+            >
+              <option value="gemini">
+                Gemini ({capabilities.status === 'unreachable' ? 'backend unreachable' : capabilities.gemini ? 'ready' : 'key missing'})
+              </option>
+              <option value="openai">
+                OpenAI ({capabilities.status === 'unreachable' ? 'backend unreachable' : capabilities.openai ? 'ready' : 'key missing'})
+              </option>
+              <option value="anthropic">
+                Anthropic ({capabilities.status === 'unreachable' ? 'backend unreachable' : capabilities.anthropic ? 'ready' : 'key missing'})
+              </option>
+            </select>
+          </div>
+          <div className="flex items-center gap-2">
+            <select
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              className={`${inputClass} text-xs min-h-[34px] font-mono flex-1`}
+              aria-label="AI model"
+            >
+              {availableModels.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => setShowDiagnostics((v) => !v)}
+              className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap cursor-pointer"
+            >
+              {showDiagnostics ? 'Hide diagnostics' : 'AI diagnostics'}
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          {messages.length === 0 && (
-            <div className="space-y-4">
-              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Ask about your stored tasks, courses, GPA, finances, goals, or projects. State-changing tool proposals always wait for your explicit approval before executing.
+          {showDiagnostics && (
+            <AIDiagnosticsPanel
+              provider={provider}
+              model={selectedModel}
+              lastTest={lastDiagTest}
+              onTestResult={setLastDiagTest}
+              compact
+            />
+          )}
+
+          {capabilities.status === 'unreachable' ? (
+            <div className="rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/20 p-3 text-xs text-rose-900 dark:text-rose-200 leading-relaxed space-y-1">
+              <p className="font-semibold">
+                AI Unavailable — Backend API unreachable (/api/*)
               </p>
-              {capabilities.status === 'unreachable' ? (
-                <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed space-y-1">
-                  <p className="font-medium">
-                    AI backend routes (/api/*) are currently unreachable.
-                  </p>
-                  {capabilities.statusError && <p>{capabilities.statusError}</p>}
-                  <p>
-                    You can still generate a local deterministic briefing from your stored workspace data below (no simulated AI is substituted).
-                  </p>
-                </div>
-              ) : capabilities.status === 'connected' && !selectedReady ? (
-                <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
-                  The server backend is reachable, but{' '}
-                  <span className="font-mono">
-                    {provider === 'gemini'
-                      ? 'GEMINI_API_KEY'
-                      : provider === 'openai'
-                      ? 'OPENAI_API_KEY'
-                      : 'ANTHROPIC_API_KEY'}
-                  </span>{' '}
-                  is not set in the server environment. You can still run a live local deterministic briefing from your workspace records below.
-                </div>
-              ) : null}
-              <button type="button" onClick={runLocalBriefing} className={`${secondaryBtnClass} w-full`}>
-                Generate Local Daily Briefing
-              </button>
+              {capabilities.statusError && <p>{capabilities.statusError}</p>}
+              <p>
+                No AI response will be substituted with simulated text. You can still inspect and calculate offline workspace records below.
+              </p>
             </div>
+          ) : capabilities.status === 'connected' && !selectedReady ? (
+            <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed space-y-1">
+              <p className="font-semibold">
+                Live AI Unavailable — {capabilities.aiProviderDetails[provider].envVar} is missing
+              </p>
+              <p>
+                The backend is reachable and configured for <span className="font-mono">{provider} / {selectedModel}</span>, but{' '}
+                <span className="font-mono">{capabilities.aiProviderDetails[provider].envVar}</span> is not set in the server runtime environment or Secret Manager. Selecting Helium as the build model in AI Studio does not automatically supply a runtime API key.
+              </p>
+            </div>
+          ) : null}
+
+          {messages.length === 0 && (
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Ask live Gemini Intelligence about your stored tasks, courses, GPA, finances, goals, or projects. All state-changing proposals require explicit confirmation.
+            </p>
           )}
 
           {messages.map((msg) => (
@@ -647,9 +723,14 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
                   : 'border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#111827] text-slate-800 dark:text-slate-200 mr-4'
               }`}
             >
-              {(msg.provider || msg.routedAgent) && (
+              {msg.isError && msg.errorCode && (
+                <div className="mb-1 text-[10px] font-mono uppercase tracking-wide text-rose-700 dark:text-rose-300">
+                  AI Error · {describeAIErrorCode(msg.errorCode)}
+                </div>
+              )}
+              {(msg.provider || msg.routedAgent) && !msg.isError && (
                 <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                  {msg.provider && <span>{msg.provider}{msg.model ? ` · ${msg.model}` : ''}</span>}
+                  {msg.provider && <span>Live AI · {msg.provider}{msg.model ? ` · ${msg.model}` : ''}</span>}
                   {msg.routedAgent && <span>agent: {msg.routedAgent}</span>}
                   {msg.contextSources && msg.contextSources.length > 0 && (
                     <span>sources: {msg.contextSources.length}</span>
@@ -743,6 +824,31 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
               )}
             </div>
           ))}
+          {localSummary && (
+            <div className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/70 p-3.5 text-xs space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+                  <Calculator className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Workspace Summary (Local Calculation · Not AI)</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLocalSummary(null)}
+                  className="text-[11px] text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+              <ul className="space-y-1 text-slate-700 dark:text-slate-300 list-disc pl-4">
+                {localSummary.lines.map((line, i) => (
+                  <li key={i}>{line}</li>
+                ))}
+              </ul>
+              <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                Computed offline directly from IndexedDB records · {new Date(localSummary.generatedAt).toLocaleTimeString()}
+              </p>
+            </div>
+          )}
         </div>
 
         <form onSubmit={(e) => void handleSend(e)} className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
@@ -750,7 +856,7 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
             <input
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="Ask Yankho Intelligence..."
+              placeholder={`Ask ${provider} (${selectedModel})...`}
               className={inputClass}
               aria-label="Prompt for Yankho Intelligence"
             />
@@ -758,11 +864,14 @@ export function IntelligencePanel({ onClose }: { onClose: () => void }) {
               <Send className="w-4 h-4" />
             </button>
           </div>
-          {messages.length > 0 && (
-            <button type="button" onClick={runLocalBriefing} className="text-xs text-blue-600 dark:text-blue-400 hover:underline cursor-pointer">
-              Run local briefing
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={calculateLocalWorkspaceSummary}
+            className={`${secondaryBtnClass} w-full text-[11px] min-h-[34px] inline-flex items-center justify-center gap-1.5`}
+          >
+            <Calculator className="w-3.5 h-3.5" />
+            Calculate Local Workspace Summary (Not AI)
+          </button>
         </form>
       </div>
     </div>
